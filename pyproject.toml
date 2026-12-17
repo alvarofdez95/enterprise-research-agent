@@ -13,8 +13,10 @@ authors = [{ name = "Álvaro Fernández", email = "alvaropenk@gmail.com" }]
 dependencies = [
     "httpx>=0.27.0",
     "langgraph>=0.2.0",
+    "mcp>=2.0.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.2.0",
+    "sqlglot>=25.0.0",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +35,7 @@ all = [
 
 [project.scripts]
 enterprise-research-agent = "enterprise_research_agent.cli:main"
+enterprise-mcp-server = "enterprise_research_agent.mcp_server.__main__:main"
 
 [dependency-groups]
 dev = [

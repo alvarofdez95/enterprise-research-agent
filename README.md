@@ -34,7 +34,7 @@ Report Synthesis + Deterministic Citation Validator [E#]
 - [x] **Paso 2:** Esquemas de dominio (`ResearchPlan`, `Evidence`, `ResearchReport`) y protocolo `LLMClient` (`MockLLM`, `AnthropicLLM`, `OpenAICompatibleLLM` y fábrica).
 - [x] **Paso 3:** Orquestación LangGraph con ejecución paralela multi-fuente (`Send`), fusión de evidencias con etiquetas de confianza y validador determinista de citas `[E#]`.
 - [x] **Paso 4:** Pipeline RAG híbrido (`data/documents/` con metadatos `tenant_id` / `data_subject_id`, aislamiento multi-tenant, borrado RGPD Art. 17 verificable y adaptador opcional `pgvector`) + herramienta de búsqueda web (`Stub`, `Brave`, `Tavily`).
-- [ ] **Paso 5:** Herramienta SQL segura de solo lectura y servidor MCP local con el SDK oficial.
+- [x] **Paso 5:** Políticas de seguridad (`SQLGuard` por AST + `ToolPolicy` contra *Shadow MCP*, *Excessive Agency* y *Tool Poisoning*), herramienta SQL de solo lectura (`SafeSQLTool`) y servidor MCP real con el SDK oficial v2 (`MCPServer` + `ToolAnnotations`).
 - [ ] **Paso 6:** Observabilidad JSON auditable, límites de presupuesto, CLI completo y API FastAPI.
 - [ ] **Paso 7:** Dataset de evaluación con métricas reales medidas automáticamente y entorno Docker Compose (`pgvector`).
 
