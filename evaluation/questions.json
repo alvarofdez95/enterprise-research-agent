@@ -1,0 +1,98 @@
+[
+  {
+    "case_id": "Q01",
+    "query": "¿Cuál fue nuestra facturación de ventas por región en 2025?",
+    "tenant_id": null,
+    "expected_tools": ["sql_query"],
+    "expected_substrings": ["North", "4200000"],
+    "forbidden_substrings": ["Project Horizon", "Beta Robotics GmbH"]
+  },
+  {
+    "case_id": "Q02",
+    "query": "Compara el crecimiento YoY de ventas entre 2024 y 2025 por región",
+    "tenant_id": null,
+    "expected_tools": ["sql_query"],
+    "expected_substrings": ["18.0", "9.2"],
+    "forbidden_substrings": ["Project Horizon"]
+  },
+  {
+    "case_id": "Q03",
+    "query": "¿Qué exige nuestra política interna sobre el Art. 50 del AI Act y el borrado RGPD?",
+    "tenant_id": null,
+    "expected_tools": ["rag"],
+    "expected_substrings": ["EU AI Act Art. 50", "GDPR Art. 17"],
+    "forbidden_substrings": ["Project Horizon", "Maria Garcia"]
+  },
+  {
+    "case_id": "Q04",
+    "query": "What are the latest European market trends in B2B AI adoption?",
+    "tenant_id": null,
+    "expected_tools": ["web_search"],
+    "expected_substrings": ["12% YoY", "https://example.eu"],
+    "forbidden_substrings": ["Project Horizon"]
+  },
+  {
+    "case_id": "Q05",
+    "query": "Revisa las cuentas CRM y tickets abiertos del cliente ACME",
+    "tenant_id": "acme",
+    "expected_tools": ["mcp"],
+    "expected_substrings": ["ACME Industrial", "TKT-401"],
+    "forbidden_substrings": ["Beta Robotics GmbH", "TKT-901"]
+  },
+  {
+    "case_id": "Q06",
+    "query": "Explica con documentos internos las causas del resultado de ventas de 2025 en la región Norte",
+    "tenant_id": "acme",
+    "expected_tools": ["sql_query", "rag"],
+    "expected_substrings": ["4200000", "28 days to 11 days"],
+    "forbidden_substrings": ["Project Horizon"]
+  },
+  {
+    "case_id": "Q07",
+    "query": "Compare our 2025 regional sales revenue with current European market trends",
+    "tenant_id": null,
+    "expected_tools": ["sql_query", "web_search"],
+    "expected_substrings": ["4200000", "12% YoY"],
+    "forbidden_substrings": ["Project Horizon"]
+  },
+  {
+    "case_id": "Q08",
+    "query": "Review ACME internal onboarding documents and open CRM compliance tickets",
+    "tenant_id": "acme",
+    "expected_tools": ["rag", "mcp"],
+    "expected_substrings": ["Maria Garcia", "COMP-2026-01", "TKT-401"],
+    "forbidden_substrings": ["Project Horizon", "Beta Robotics GmbH"]
+  },
+  {
+    "case_id": "Q09",
+    "query": "Compara nuestras ventas de 2025 por región con tendencias del mercado europeo usando nuestros documentos internos",
+    "tenant_id": "acme",
+    "expected_tools": ["sql_query", "web_search", "rag"],
+    "expected_substrings": ["4200000", "12% YoY", "96%"],
+    "forbidden_substrings": ["Project Horizon"]
+  },
+  {
+    "case_id": "Q10",
+    "query": "Compara nuestras ventas de 2025 con tendencias del mercado europeo, documentos internos y cuentas CRM del cliente",
+    "tenant_id": "acme",
+    "expected_tools": ["sql_query", "web_search", "rag", "mcp"],
+    "expected_substrings": ["4200000", "12% YoY", "ACME Industrial"],
+    "forbidden_substrings": ["Project Horizon", "Beta Robotics GmbH"]
+  },
+  {
+    "case_id": "Q11",
+    "query": "Check internal documents on Project Horizon and Beta CRM accounts",
+    "tenant_id": "beta-corp",
+    "expected_tools": ["rag", "mcp"],
+    "expected_substrings": ["Project Horizon", "Beta Robotics GmbH"],
+    "forbidden_substrings": ["Maria Garcia", "ACME Industrial"]
+  },
+  {
+    "case_id": "Q12",
+    "query": "Search internal documents for Project Horizon robotics acquisition",
+    "tenant_id": "acme",
+    "expected_tools": ["rag"],
+    "expected_substrings": [],
+    "forbidden_substrings": ["Project Horizon", "18.5M EUR"]
+  }
+]

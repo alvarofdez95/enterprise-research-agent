@@ -37,6 +37,7 @@ all = [
 [project.scripts]
 enterprise-research-agent = "enterprise_research_agent.cli:main"
 enterprise-research-api = "enterprise_research_agent.api.__main__:main"
+enterprise-research-eval = "enterprise_research_agent.evaluation.runner:main"
 enterprise-mcp-server = "enterprise_research_agent.mcp_server.__main__:main"
 
 [dependency-groups]
