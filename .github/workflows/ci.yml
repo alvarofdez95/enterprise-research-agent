@@ -35,3 +35,6 @@ jobs:
 
       - name: Run tests with coverage
         run: uv run pytest --cov=enterprise_research_agent --cov-report=term-missing
+
+      - name: Run evaluation regression gate
+        run: uv run enterprise-research-eval --fail-under-routing 0.95 --require-strict-security
