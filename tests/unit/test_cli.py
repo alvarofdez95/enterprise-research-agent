@@ -83,4 +83,4 @@ def test_cli_runs_research_query_in_markdown_and_json_modes(
     payload = json.loads(json_out)
     assert payload["citation_validation"]["is_valid"] is True
     assert payload["plan"]["tools"] == ["sql_query", "rag"]
-    assert all(item["tenant_id"] == "tenant-1" for item in payload["evidence"])
+    assert all(item["tenant_id"] in {None, "tenant-1"} for item in payload["evidence"])

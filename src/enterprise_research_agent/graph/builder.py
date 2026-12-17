@@ -29,7 +29,7 @@ from enterprise_research_agent.services.citations import (
 )
 from enterprise_research_agent.services.evidence import fuse_evidence
 from enterprise_research_agent.tools.protocol import ResearchTool
-from enterprise_research_agent.tools.stubs import create_stub_tool_registry
+from enterprise_research_agent.tools.registry import create_tool_registry
 
 
 class ResearchRunResult(BaseModel):
@@ -190,7 +190,7 @@ async def run_research(
     """Execute an end-to-end multi-source research run and return a typed result."""
     active_settings = settings or get_settings()
     active_llm = llm or create_llm_client(active_settings)
-    active_tools = tools if tools is not None else create_stub_tool_registry()
+    active_tools = tools if tools is not None else create_tool_registry(active_settings)
 
     graph = build_research_graph(
         llm=active_llm,

@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Álvaro Fernández", email = "alvaropenk@gmail.com" }]
 dependencies = [
+    "httpx>=0.27.0",
     "langgraph>=0.2.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.2.0",
@@ -19,9 +20,15 @@ dependencies = [
 [project.optional-dependencies]
 anthropic = ["anthropic>=0.40.0"]
 openai = ["openai>=1.50.0"]
+pgvector = ["psycopg[binary]>=3.2.0"]
 all-llms = [
     "anthropic>=0.40.0",
     "openai>=1.50.0",
+]
+all = [
+    "anthropic>=0.40.0",
+    "openai>=1.50.0",
+    "psycopg[binary]>=3.2.0",
 ]
 
 [project.scripts]
@@ -55,7 +62,7 @@ mypy_path = "src"
 packages = ["enterprise_research_agent"]
 
 [[tool.mypy.overrides]]
-module = ["anthropic", "openai"]
+module = ["anthropic", "openai", "psycopg"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

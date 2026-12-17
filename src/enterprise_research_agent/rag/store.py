@@ -1,0 +1,405 @@
+"""Vector store backends with multi-tenant isolation and verifiable GDPR Art. 17 erasure."""
+
+import json
+import math
+from collections.abc import Sequence
+from typing import Any, Protocol, cast, runtime_checkable
+
+from enterprise_research_agent.rag.embeddings import tokenize
+from enterprise_research_agent.rag.models import DocumentChunk, ErasureRecord, ScoredChunk
+from enterprise_research_agent.schemas.research import SourceTrustLevel
+
+
+@runtime_checkable
+class VectorStore(Protocol):
+    """Async contract for metadata-aware vector stores supporting GDPR erasure."""
+
+    async def upsert(
+        self,
+        chunks: Sequence[DocumentChunk],
+        vectors: Sequence[Sequence[float]],
+    ) -> int:
+        """Insert or replace chunks paired with their embeddings."""
+        ...
+
+    async def search(
+        self,
+        query_text: str,
+        query_vector: Sequence[float],
+        *,
+        top_k: int = 5,
+        tenant_id: str | None = None,
+    ) -> list[ScoredChunk]:
+        """Return top-k tenant-visible chunks ranked by hybrid relevance."""
+        ...
+
+    async def erase_by_data_subject(
+        self,
+        data_subject_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> ErasureRecord:
+        """Physically delete vectors for a data subject, compact index, and verify absence."""
+        ...
+
+
+def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    if len(vec_a) != len(vec_b) or not vec_a:
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _is_tenant_visible(chunk: DocumentChunk, tenant_id: str | None) -> bool:
+    """Enforce multi-tenant isolation: shared docs (None) + exact tenant match only."""
+    if chunk.tenant_id is None:
+        return True
+    return tenant_id is not None and chunk.tenant_id == tenant_id
+
+
+class InMemoryHybridStore:
+    """In-memory hybrid store (dense cosine + IDF lexical match) with verifiable erasure."""
+
+    def __init__(self, *, vector_weight: float = 0.55) -> None:
+        if not 0.0 <= vector_weight <= 1.0:
+            raise ValueError("vector_weight must be between 0.0 and 1.0.")
+        self._vector_weight = vector_weight
+        self._lexical_weight = 1.0 - vector_weight
+        self._chunks: dict[str, DocumentChunk] = {}
+        self._vectors: dict[str, list[float]] = {}
+        self._inverted_index: dict[str, set[str]] = {}
+        self.erasure_audit_log: list[ErasureRecord] = []
+
+    @property
+    def chunk_count(self) -> int:
+        return len(self._chunks)
+
+    async def upsert(
+        self,
+        chunks: Sequence[DocumentChunk],
+        vectors: Sequence[Sequence[float]],
+    ) -> int:
+        if len(chunks) != len(vectors):
+            raise ValueError("chunks and vectors must have the same length.")
+
+        for chunk, vec in zip(chunks, vectors, strict=True):
+            self._chunks[chunk.chunk_id] = chunk
+            self._vectors[chunk.chunk_id] = list(vec)
+
+        self._rebuild_inverted_index()
+        return len(chunks)
+
+    async def search(
+        self,
+        query_text: str,
+        query_vector: Sequence[float],
+        *,
+        top_k: int = 5,
+        tenant_id: str | None = None,
+    ) -> list[ScoredChunk]:
+        visible_chunks = [
+            chunk for chunk in self._chunks.values() if _is_tenant_visible(chunk, tenant_id)
+        ]
+        if not visible_chunks:
+            return []
+
+        query_tokens = list(dict.fromkeys(tokenize(query_text)))
+        total_docs = max(1, len(visible_chunks))
+        visible_ids = {c.chunk_id for c in visible_chunks}
+
+        idf: dict[str, float] = {}
+        for tok in query_tokens:
+            matching = len(self._inverted_index.get(tok, set()) & visible_ids)
+            idf[tok] = math.log((total_docs + 1) / (matching + 1)) + 1.0
+        max_idf_sum = sum(idf.values()) or 1.0
+
+        scored: list[ScoredChunk] = []
+        for chunk in visible_chunks:
+            vec = self._vectors[chunk.chunk_id]
+            raw_cos = _cosine_similarity(query_vector, vec)
+            vec_score = max(0.0, raw_cos)
+
+            chunk_tokens = set(tokenize(f"{chunk.title} {chunk.content}"))
+            lex_score = (
+                sum(idf[tok] for tok in query_tokens if tok in chunk_tokens) / max_idf_sum
+                if query_tokens
+                else 0.0
+            )
+            combined = self._vector_weight * vec_score + self._lexical_weight * lex_score
+            scored.append(
+                ScoredChunk(
+                    chunk=chunk,
+                    score=round(combined, 6),
+                    vector_score=round(vec_score, 6),
+                    lexical_score=round(lex_score, 6),
+                )
+            )
+
+        scored.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
+        return scored[:top_k]
+
+    async def erase_by_data_subject(
+        self,
+        data_subject_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> ErasureRecord:
+        """Delete physical chunks and vectors, compact inverted index, and verify zero residue."""
+        to_delete = sorted(
+            chunk_id
+            for chunk_id, chunk in self._chunks.items()
+            if chunk.data_subject_id == data_subject_id
+            and (tenant_id is None or chunk.tenant_id == tenant_id)
+        )
+
+        for chunk_id in to_delete:
+            del self._chunks[chunk_id]
+            self._vectors.pop(chunk_id, None)
+
+        # Full index compaction eliminates residual ghost terms from deleted chunks.
+        self._rebuild_inverted_index()
+
+        # Post-erasure verification check (Art. 17 + Art. 30 auditability).
+        remaining_chunks = [
+            c
+            for c in self._chunks.values()
+            if c.data_subject_id == data_subject_id
+            and (tenant_id is None or c.tenant_id == tenant_id)
+        ]
+        remaining_vectors = [cid for cid in to_delete if cid in self._vectors]
+        verified_absent = len(remaining_chunks) == 0 and len(remaining_vectors) == 0
+
+        record = ErasureRecord(
+            data_subject_id=data_subject_id,
+            tenant_id=tenant_id,
+            deleted_chunk_ids=to_delete,
+            index_compacted=True,
+            verified_absent=verified_absent,
+        )
+        self.erasure_audit_log.append(record)
+        return record
+
+    def _rebuild_inverted_index(self) -> None:
+        rebuilt: dict[str, set[str]] = {}
+        for chunk_id, chunk in self._chunks.items():
+            for token in set(tokenize(f"{chunk.title} {chunk.content}")):
+                rebuilt.setdefault(token, set()).add(chunk_id)
+        self._inverted_index = rebuilt
+
+
+PGVECTOR_DDL_TEMPLATE = """
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS document_chunks (
+    chunk_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    tenant_id TEXT,
+    data_subject_id TEXT,
+    trust_level TEXT NOT NULL DEFAULT 'internal_unverified',
+    metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    embedding vector({dimensions}) NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_chunks_tenant ON document_chunks (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_document_chunks_subject ON document_chunks (data_subject_id);
+CREATE INDEX IF NOT EXISTS idx_document_chunks_hnsw
+    ON document_chunks USING hnsw (embedding vector_cosine_ops);
+"""
+
+
+def _vector_literal(values: Sequence[float]) -> str:
+    return "[" + ",".join(f"{v:.8f}" for v in values) + "]"
+
+
+class PgVectorStore:
+    """Optional PostgreSQL + pgvector store enforcing tenant filtering and HNSW reindexing."""
+
+    def __init__(
+        self,
+        *,
+        database_url: str | None = None,
+        dimensions: int = 256,
+        connection: Any | None = None,
+    ) -> None:
+        self._database_url = database_url
+        self._dimensions = dimensions
+        self._injected_connection = connection
+
+    def _connect(self) -> Any:
+        if self._injected_connection is not None:
+            return self._injected_connection
+        if not self._database_url:
+            raise ValueError("PgVectorStore requires database_url.")
+        try:
+            import psycopg
+        except ImportError as exc:
+            raise RuntimeError(
+                "The 'psycopg' package is not installed. Run: uv sync --extra pgvector"
+            ) from exc
+        return psycopg.connect(self._database_url)
+
+    def ensure_schema(self) -> None:
+        """Create table and HNSW/metadata indexes if missing."""
+        ddl = PGVECTOR_DDL_TEMPLATE.format(dimensions=self._dimensions)
+        conn = self._connect()
+        with conn.cursor() as cur:
+            cur.execute(ddl)
+        conn.commit()
+
+    async def upsert(
+        self,
+        chunks: Sequence[DocumentChunk],
+        vectors: Sequence[Sequence[float]],
+    ) -> int:
+        if len(chunks) != len(vectors):
+            raise ValueError("chunks and vectors must have the same length.")
+        if not chunks:
+            return 0
+
+        sql = """
+        INSERT INTO document_chunks (
+            chunk_id, doc_id, title, content, chunk_index,
+            tenant_id, data_subject_id, trust_level, metadata, embedding
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector)
+        ON CONFLICT (chunk_id) DO UPDATE SET
+            title = EXCLUDED.title,
+            content = EXCLUDED.content,
+            tenant_id = EXCLUDED.tenant_id,
+            data_subject_id = EXCLUDED.data_subject_id,
+            trust_level = EXCLUDED.trust_level,
+            metadata = EXCLUDED.metadata,
+            embedding = EXCLUDED.embedding
+        """
+        conn = self._connect()
+        with conn.cursor() as cur:
+            for chunk, vec in zip(chunks, vectors, strict=True):
+                cur.execute(
+                    sql,
+                    (
+                        chunk.chunk_id,
+                        chunk.doc_id,
+                        chunk.title,
+                        chunk.content,
+                        chunk.chunk_index,
+                        chunk.tenant_id,
+                        chunk.data_subject_id,
+                        chunk.trust_level,
+                        json.dumps(chunk.metadata),
+                        _vector_literal(vec),
+                    ),
+                )
+        conn.commit()
+        return len(chunks)
+
+    async def search(
+        self,
+        query_text: str,
+        query_vector: Sequence[float],
+        *,
+        top_k: int = 5,
+        tenant_id: str | None = None,
+    ) -> list[ScoredChunk]:
+        del query_text
+        vec_lit = _vector_literal(query_vector)
+        if tenant_id is None:
+            sql = """
+            SELECT chunk_id, doc_id, title, content, chunk_index,
+                   tenant_id, data_subject_id, trust_level, metadata,
+                   1 - (embedding <=> %s::vector) AS similarity
+            FROM document_chunks
+            WHERE tenant_id IS NULL
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+            """
+            params: tuple[Any, ...] = (vec_lit, vec_lit, top_k)
+        else:
+            sql = """
+            SELECT chunk_id, doc_id, title, content, chunk_index,
+                   tenant_id, data_subject_id, trust_level, metadata,
+                   1 - (embedding <=> %s::vector) AS similarity
+            FROM document_chunks
+            WHERE tenant_id IS NULL OR tenant_id = %s
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+            """
+            params = (vec_lit, tenant_id, vec_lit, top_k)
+
+        conn = self._connect()
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+        results: list[ScoredChunk] = []
+        for row in rows:
+            raw_meta = row[8] if isinstance(row[8], dict) else {}
+            chunk = DocumentChunk(
+                chunk_id=str(row[0]),
+                doc_id=str(row[1]),
+                title=str(row[2]),
+                content=str(row[3]),
+                chunk_index=int(row[4]),
+                tenant_id=row[5],
+                data_subject_id=row[6],
+                trust_level=cast(SourceTrustLevel, str(row[7])),
+                metadata=raw_meta,
+            )
+            sim = max(0.0, float(row[9]))
+            results.append(
+                ScoredChunk(chunk=chunk, score=round(sim, 6), vector_score=round(sim, 6))
+            )
+        return results
+
+    async def erase_by_data_subject(
+        self,
+        data_subject_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> ErasureRecord:
+        """Delete matching rows, REINDEX HNSW to purge ghost vectors, and verify 0 remaining."""
+        conn = self._connect()
+        with conn.cursor() as cur:
+            if tenant_id is None:
+                cur.execute(
+                    "DELETE FROM document_chunks WHERE data_subject_id = %s RETURNING chunk_id",
+                    (data_subject_id,),
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM document_chunks "
+                    "WHERE data_subject_id = %s AND tenant_id = %s RETURNING chunk_id",
+                    (data_subject_id, tenant_id),
+                )
+            deleted_ids = [str(row[0]) for row in cur.fetchall()]
+
+            # Reindex HNSW structure to avoid ghost-vector reconstruction from navigation graphs.
+            cur.execute("REINDEX INDEX idx_document_chunks_hnsw")
+
+            if tenant_id is None:
+                cur.execute(
+                    "SELECT COUNT(*) FROM document_chunks WHERE data_subject_id = %s",
+                    (data_subject_id,),
+                )
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) FROM document_chunks "
+                    "WHERE data_subject_id = %s AND tenant_id = %s",
+                    (data_subject_id, tenant_id),
+                )
+            remaining = int(cur.fetchone()[0])
+
+        conn.commit()
+        return ErasureRecord(
+            data_subject_id=data_subject_id,
+            tenant_id=tenant_id,
+            deleted_chunk_ids=sorted(deleted_ids),
+            index_compacted=True,
+            verified_absent=remaining == 0,
+        )
