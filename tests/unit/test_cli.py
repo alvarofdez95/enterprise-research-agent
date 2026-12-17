@@ -63,3 +63,24 @@ def test_cli_without_args_prints_help(capsys: pytest.CaptureFixture[str]) -> Non
 
     assert exit_code == 0
     assert "usage: enterprise-research-agent" in capsys.readouterr().out
+
+
+def test_cli_runs_research_query_in_markdown_and_json_modes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    md_code = main(["Compara ventas con tendencias del mercado europeo"])
+    md_out = capsys.readouterr().out
+    assert md_code == 0
+    assert "# Research Report:" in md_out
+    assert "## Sources" in md_out
+    assert "EU AI Act Art. 50" in md_out
+
+    json_code = main(
+        ["Compara ventas con documentos internos", "--json", "--tenant-id", "tenant-1"]
+    )
+    json_out = capsys.readouterr().out
+    assert json_code == 0
+    payload = json.loads(json_out)
+    assert payload["citation_validation"]["is_valid"] is True
+    assert payload["plan"]["tools"] == ["sql_query", "rag"]
+    assert all(item["tenant_id"] == "tenant-1" for item in payload["evidence"])
