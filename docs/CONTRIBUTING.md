@@ -2,29 +2,28 @@
 
 ## Configuración de desarrollo
 
+Este proyecto utiliza `uv` y `pyproject.toml` como única fuente de dependencias (Python 3.12).
+
 ```bash
-pip install -e ".[dev]"
+uv sync
 ```
 
-## Estilo de código
+## Calidad de código
 
 ```bash
-# Formato
-black .
-
 # Linting
-ruff check . --fix
+uv run ruff check .
 
-# Type checking
-mypy . --strict
+# Formato
+uv run ruff format --check .
+
+# Tipado estático
+uv run mypy src tests
 ```
 
 ## Tests
 
 ```bash
-# Ejecutar todos los tests
-pytest
-
-# Con cobertura
-pytest --cov=. --cov-report=html
+# Ejecutar tests con cobertura
+uv run pytest --cov=enterprise_research_agent --cov-report=term-missing
 ```

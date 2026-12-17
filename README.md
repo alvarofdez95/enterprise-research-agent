@@ -1,174 +1,77 @@
 # Enterprise Research Agent
 
-Un agente inteligente que responde preguntas complejas combinando múltiples fuentes de información: búsqueda web, recuperación de documentos internos (RAG), consultas SQL y herramientas vía MCP.
+Agente de investigación empresarial diseñado para responder preguntas complejas combinando múltiples fuentes de información (RAG interno, SQL seguro, búsqueda web y herramientas MCP), devolviendo informes estructurados con citas verificables y controles de seguridad explícitos.
 
-## Problema
+## Arquitectura objetivo
 
-Las empresas a menudo necesitan responder preguntas que requieren información de múltiples fuentes:
-- ¿Cuál es el estado actual del mercado? (web)
-- ¿Qué datos tenemos sobre nuestros clientes? (base de datos)
-- ¿Qué dice nuestra documentación interna? (RAG)
-- ¿Cómo integramos con nuestros sistemas? (MCP)
-
-Hacer esto manualmente es lento, propenso a errores y no escala.
-
-## Solución
-
-Este agente:
-1. Recibe una pregunta en lenguaje natural
-2. Decide qué fuentes consultar (web, SQL, RAG, MCP)
-3. Ejecuta las consultas en paralelo donde sea posible
-4. Sintetiza los resultados en un informe coherente con citas
-
-## Qué demuestra este proyecto
-
-- **Orquestación compleja:** routing dinámico de queries a múltiples herramientas
-- **Integración multi-fuente:** web + base de datos + documentos + APIs
-- **Criterio técnico:** no solo "conectar un LLM a una API", sino decidir *qué* conectar y cuándo
-- **Producción-ready:** evaluación, observabilidad, tests
-
-## Arquitectura
-
-```
-Query
-  ↓
-Router (decide qué herramientas usar)
-  ↓
-  ├─→ Web Search Tool
-  ├─→ SQL Query Engine
-  ├─→ RAG Retriever
-  └─→ MCP Client
-  ↓
-Synthesizer (combina resultados)
-  ↓
-Final Report (con citas)
+```text
+User Query
+  |
+  v
+Router (structured output -> multi-tool plan)
+  |
+  +--> Web Search Tool (Protocol: stub / Brave / Tavily)
+  +--> Safe SQL Tool (read-only + AST guard)
+  +--> RAG Retriever (metadata-aware: memory / pgvector)
+  +--> MCP Client (allow-listed business tools)
+  |
+  v
+Evidence Fusion & Deduplication
+  |
+  v
+Report Synthesis + Deterministic Citation Validator [E#]
 ```
 
-## Stack
+## Principios de diseño
 
-- **Orquestación:** LangGraph
-- **LLM:** Anthropic Claude
-- **RAG:** LangChain, vector store (pgvector/Pinecone)
-- **SQL:** SQLAlchemy, PostgreSQL
-- **Integración:** MCP (Model Context Protocol)
-- **Observabilidad:** LangSmith
-- **Testing:** pytest
+* **Offline-first y testeable:** la configuración por defecto (`mock`, `stub`, `memory`) permite ejecutar tests y pruebas locales sin claves externas ni coste de API.
+* **Desacoplamiento por protocolos:** cambiar de proveedor LLM, motor de búsqueda o base vectorial es un cambio de configuración, no de lógica de negocio.
+* **Seguridad como frontera explícita:** credenciales protegidas con `SecretStr`, límites configurables de pasos y presupuesto de tokens, y separación clara de políticas de acceso (SQL, herramientas MCP, aislamiento de metadatos en RAG).
 
-## Instalación
+## Estado del proyecto (construcción incremental)
 
-### Requisitos previos
-- Python 3.10+
-- PostgreSQL (opcional, para SQL queries)
-- Claves API: Anthropic, Brave Search (opcional)
+- [x] **Paso 1:** Estructura `src/`, gestión con `uv`, configuración Pydantic v2 (*lazy* + `SecretStr`), CLI de diagnóstico y CI en GitHub Actions (`ruff`, `mypy`, `pytest`).
+- [ ] **Paso 2:** Esquemas de dominio (`ResearchPlan`, `Evidence`, `ResearchReport`) y protocolo `LLMClient` (`MockLLM` + Anthropic/OpenAI).
+- [ ] **Paso 3:** Orquestación LangGraph con ejecución paralela multi-fuente, fusión de evidencias y validador determinista de citas `[E#]`.
+- [ ] **Paso 4:** Pipeline RAG con metadatos (`tenant_id`, `data_subject_id`) y herramienta de búsqueda web.
+- [ ] **Paso 5:** Herramienta SQL segura de solo lectura y servidor MCP local con el SDK oficial.
+- [ ] **Paso 6:** Observabilidad JSON auditable, límites de presupuesto, CLI completo y API FastAPI.
+- [ ] **Paso 7:** Dataset de evaluación con métricas reales medidas automáticamente y entorno Docker Compose (`pgvector`).
 
-### Setup
+## Instalación y uso local
+
+Requisitos previos: Python 3.11+ (3.12 recomendado) y [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# 1. Clonar el repo
-git clone https://github.com/alvaropenk/enterprise-research-agent.git
+# 1. Clonar el repositorio
+git clone git@github.com:alvarofdez95/enterprise-research-agent.git
 cd enterprise-research-agent
 
-# 2. Crear entorno virtual
-python -m venv venv
-source venv/bin/activate  # En Windows: venv\Scripts\activate
+# 2. Instalar entorno y dependencias de desarrollo
+uv sync
 
-# 3. Instalar dependencias
-pip install -r requirements.txt
-
-# 4. Configurar variables de entorno
-cp .env.example .env
-# Editar .env con tus API keys
+# 3. Verificar configuración activa (modo offline seguro por defecto)
+uv run enterprise-research-agent --check-config
 ```
 
-## Uso
+Si quieres activar proveedores externos más adelante, copia `.env.example` a `.env` y rellena únicamente las variables del proveedor seleccionado.
 
-### Como script
+## Calidad y tests
 
 ```bash
-python main.py "¿Cuáles son las últimas tendencias en IA?"
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src tests
+uv run pytest --cov=enterprise_research_agent --cov-report=term-missing
 ```
-
-### Como módulo
-
-```python
-import asyncio
-from main import main
-
-result = asyncio.run(main("¿Cuáles son nuestros clientes más grandes?"))
-print(result)
-```
-
-### Como API (opcional)
-
-```bash
-# Requiere instalación adicional: pip install fastapi uvicorn
-python api.py
-# Visita http://localhost:8000/docs
-```
-
-## Evaluación
-
-El proyecto incluye un pipeline de evaluación que mide:
-
-| Métrica | Descripción |
-| --- | --- |
-| **Accuracy** | % de preguntas respondidas correctamente |
-| **Retrieval Recall** | % de documentos relevantes recuperados |
-| **Tool Success Rate** | % de llamadas a herramientas que no fallaron |
-| **Latency** | Tiempo medio de respuesta |
-| **Cost** | Coste medio por query |
-
-```bash
-# Ejecutar evaluación
-python -m evaluation.metrics
-```
-
-Ejemplo de resultados:
-```
-Accuracy:          91%
-Retrieval Recall:  94%
-Tool Success:      97%
-Latency:           2.2s
-Cost/query:        $0.02
-```
-
-## Limitaciones
-
-- Las respuestas son tan buenas como la calidad de los datos en las fuentes
-- El web scraping puede estar limitado por robots.txt
-- La base de datos SQL solo puede consultar lo que autorices
-- El coste puede crecer rápidamente con queries complejas
-
-## Roadmap
-
-- [ ] Soporte para más idiomas en RAG
-- [ ] Caché de resultados frecuentes
-- [ ] Feedback humano en el bucle (RLHF)
-- [ ] Despliegue en AWS con auto-scaling
-- [ ] Dashboard de métricas y costes
-
-## Contribuciones
-
-Las contribuciones son bienvenidas. Por favor:
-1. Haz fork del repo
-2. Crea una rama para tu feature (`git checkout -b feature/amazing-feature`)
-3. Commit tus cambios (`git commit -m 'Add amazing feature'`)
-4. Push a la rama (`git push origin feature/amazing-feature`)
-5. Abre un Pull Request
 
 ## Licencia
 
-MIT License — ver `LICENSE` para más detalles.
+MIT License. Ver [LICENSE](LICENSE) para más detalles.
 
 ## Contacto
 
 **Álvaro Fernández Carrasco**
-- Email: alvaropenk@gmail.com
-- LinkedIn: [tu-perfil]
-- GitHub: @alvaropenk
 
-## Referencias y recursos
-
-- [LangGraph Documentation](https://python.langchain.com/en/latest/modules/agents/agent_types/langgraph.html)
-- [Anthropic Claude API](https://docs.anthropic.com/)
-- [Model Context Protocol](https://modelcontextprotocol.io/)
+* Email: alvaropenk@gmail.com
+* GitHub: [@alvarofdez95](https://github.com/alvarofdez95)
