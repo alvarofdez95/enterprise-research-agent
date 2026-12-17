@@ -31,7 +31,7 @@ Report Synthesis + Deterministic Citation Validator [E#]
 ## Estado del proyecto (construcción incremental)
 
 - [x] **Paso 1:** Estructura `src/`, gestión con `uv`, configuración Pydantic v2 (*lazy* + `SecretStr`), CLI de diagnóstico y CI en GitHub Actions (`ruff`, `mypy`, `pytest`).
-- [ ] **Paso 2:** Esquemas de dominio (`ResearchPlan`, `Evidence`, `ResearchReport`) y protocolo `LLMClient` (`MockLLM` + Anthropic/OpenAI).
+- [x] **Paso 2:** Esquemas de dominio (`ResearchPlan`, `Evidence`, `ResearchReport`) y protocolo `LLMClient` (`MockLLM`, `AnthropicLLM`, `OpenAICompatibleLLM` y fábrica).
 - [ ] **Paso 3:** Orquestación LangGraph con ejecución paralela multi-fuente, fusión de evidencias y validador determinista de citas `[E#]`.
 - [ ] **Paso 4:** Pipeline RAG con metadatos (`tenant_id`, `data_subject_id`) y herramienta de búsqueda web.
 - [ ] **Paso 5:** Herramienta SQL segura de solo lectura y servidor MCP local con el SDK oficial.
@@ -40,15 +40,20 @@ Report Synthesis + Deterministic Citation Validator [E#]
 
 ## Instalación y uso local
 
-Requisitos previos: Python 3.11+ (3.12 recomendado) y [`uv`](https://docs.astral.sh/uv/).
+Requisitos previos: Python 3.12+ y [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
 # 1. Clonar el repositorio
 git clone git@github.com:alvarofdez95/enterprise-research-agent.git
 cd enterprise-research-agent
 
-# 2. Instalar entorno y dependencias de desarrollo
+# 2. Instalar entorno y dependencias de desarrollo (modo offline por defecto)
 uv sync
+
+# Opcional: instalar SDKs de proveedores LLM externos
+# uv sync --extra anthropic
+# uv sync --extra openai
+# uv sync --extra all-llms
 
 # 3. Verificar configuración activa (modo offline seguro por defecto)
 uv run enterprise-research-agent --check-config
