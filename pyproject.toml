@@ -7,12 +7,20 @@ name = "enterprise-research-agent"
 version = "0.1.0"
 description = "Enterprise research agent combining multi-source routing (RAG, SQL, Web, MCP) with verifiable citations and security controls."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 authors = [{ name = "Álvaro Fernández", email = "alvaropenk@gmail.com" }]
 dependencies = [
     "pydantic>=2.7.0",
     "pydantic-settings>=2.2.0",
+]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.40.0"]
+openai = ["openai>=1.50.0"]
+all-llms = [
+    "anthropic>=0.40.0",
+    "openai>=1.50.0",
 ]
 
 [project.scripts]
@@ -44,6 +52,10 @@ strict = true
 warn_unused_configs = true
 mypy_path = "src"
 packages = ["enterprise_research_agent"]
+
+[[tool.mypy.overrides]]
+module = ["anthropic", "openai"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

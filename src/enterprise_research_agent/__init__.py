@@ -1,7 +1,8 @@
 """Enterprise Research Agent package."""
 
 from enterprise_research_agent.config import Settings, get_settings
+from enterprise_research_agent.llm import LLMClient, create_llm_client
 
 __version__ = "0.1.0"
 
-__all__ = ["Settings", "__version__", "get_settings"]
+__all__ = ["LLMClient", "Settings", "__version__", "create_llm_client", "get_settings"]
