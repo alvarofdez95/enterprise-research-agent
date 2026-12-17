@@ -33,7 +33,7 @@ Report Synthesis + Deterministic Citation Validator [E#]
 - [x] **Paso 1:** Estructura `src/`, gestión con `uv`, configuración Pydantic v2 (*lazy* + `SecretStr`), CLI de diagnóstico y CI en GitHub Actions (`ruff`, `mypy`, `pytest`).
 - [x] **Paso 2:** Esquemas de dominio (`ResearchPlan`, `Evidence`, `ResearchReport`) y protocolo `LLMClient` (`MockLLM`, `AnthropicLLM`, `OpenAICompatibleLLM` y fábrica).
 - [x] **Paso 3:** Orquestación LangGraph con ejecución paralela multi-fuente (`Send`), fusión de evidencias con etiquetas de confianza y validador determinista de citas `[E#]`.
-- [ ] **Paso 4:** Pipeline RAG con metadatos (`tenant_id`, `data_subject_id`) y herramienta de búsqueda web.
+- [x] **Paso 4:** Pipeline RAG híbrido (`data/documents/` con metadatos `tenant_id` / `data_subject_id`, aislamiento multi-tenant, borrado RGPD Art. 17 verificable y adaptador opcional `pgvector`) + herramienta de búsqueda web (`Stub`, `Brave`, `Tavily`).
 - [ ] **Paso 5:** Herramienta SQL segura de solo lectura y servidor MCP local con el SDK oficial.
 - [ ] **Paso 6:** Observabilidad JSON auditable, límites de presupuesto, CLI completo y API FastAPI.
 - [ ] **Paso 7:** Dataset de evaluación con métricas reales medidas automáticamente y entorno Docker Compose (`pgvector`).
@@ -50,10 +50,11 @@ cd enterprise-research-agent
 # 2. Instalar entorno y dependencias de desarrollo (modo offline por defecto)
 uv sync
 
-# Opcional: instalar SDKs de proveedores LLM externos
+# Opcional: instalar SDKs externos o pgvector
 # uv sync --extra anthropic
 # uv sync --extra openai
-# uv sync --extra all-llms
+# uv sync --extra pgvector
+# uv sync --extra all
 
 # 3. Verificar configuración activa (modo offline seguro por defecto)
 uv run enterprise-research-agent --check-config

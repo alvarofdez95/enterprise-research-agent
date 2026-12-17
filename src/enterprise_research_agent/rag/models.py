@@ -1,0 +1,61 @@
+"""Data models for document ingestion, hybrid retrieval, and verifiable GDPR erasure."""
+
+from datetime import UTC, datetime
+
+from pydantic import BaseModel, Field, field_validator
+
+from enterprise_research_agent.schemas.research import SourceTrustLevel
+
+
+class Document(BaseModel):
+    """Raw document before chunking and vector indexing."""
+
+    doc_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+    tenant_id: str | None = None
+    data_subject_id: str | None = None
+    trust_level: SourceTrustLevel = "internal_unverified"
+    metadata: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+
+    @field_validator("doc_id", "title", "content")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Field cannot be blank.")
+        return stripped
+
+
+class DocumentChunk(BaseModel):
+    """Indexed text chunk inheriting full tenant, privacy, and trust metadata."""
+
+    chunk_id: str = Field(min_length=1)
+    doc_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+    chunk_index: int = Field(ge=0)
+    tenant_id: str | None = None
+    data_subject_id: str | None = None
+    trust_level: SourceTrustLevel = "internal_unverified"
+    metadata: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+
+
+class ScoredChunk(BaseModel):
+    """Retrieved chunk paired with hybrid, vector, and lexical relevance scores."""
+
+    chunk: DocumentChunk
+    score: float
+    vector_score: float = 0.0
+    lexical_score: float = 0.0
+
+
+class ErasureRecord(BaseModel):
+    """Auditable receipt for GDPR Art. 17 right-to-erasure execution (Art. 30 record)."""
+
+    data_subject_id: str = Field(min_length=1)
+    tenant_id: str | None = None
+    deleted_chunk_ids: list[str] = Field(default_factory=list)
+    index_compacted: bool = True
+    verified_absent: bool = True
+    erased_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

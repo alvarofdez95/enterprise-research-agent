@@ -166,3 +166,23 @@ async def test_graph_flags_hallucinated_citations_from_llm() -> None:
         issue.code == "unknown_evidence_id" and issue.evidence_id == "E99"
         for issue in result.citation_validation.issues
     )
+
+
+async def test_graph_default_registry_uses_real_rag_with_tenant_isolation() -> None:
+    acme_result = await run_research(
+        "What internal documents mention Project Horizon acquisition or Q4 regional sales?",
+        llm=MockLLM(),
+        tenant_id="acme",
+    )
+
+    rag_evidence = [ev for ev in acme_result.evidence if ev.source_type == "rag"]
+    assert rag_evidence
+    assert all("beta_tenant_confidential" not in ev.origin_id for ev in rag_evidence)
+    assert acme_result.citation_validation.is_valid is True
+
+    beta_result = await run_research(
+        "Check internal documents about Project Horizon German robotics acquisition",
+        llm=MockLLM(),
+        tenant_id="beta-corp",
+    )
+    assert any("beta_tenant_confidential" in ev.origin_id for ev in beta_result.evidence)
