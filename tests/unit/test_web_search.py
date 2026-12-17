@@ -9,7 +9,9 @@ from pydantic import SecretStr
 from enterprise_research_agent.config import Settings
 from enterprise_research_agent.tools import (
     BraveWebSearchBackend,
+    MCPResearchTool,
     RAGResearchTool,
+    SafeSQLTool,
     StubWebSearchBackend,
     TavilyWebSearchBackend,
     WebSearchBackend,
@@ -102,8 +104,10 @@ async def test_tavily_backend_posts_json_and_normalizes_results() -> None:
 
 def test_tool_registry_factory_builds_configured_backends() -> None:
     default_registry = create_tool_registry(Settings())
+    assert isinstance(default_registry["sql_query"], SafeSQLTool)
     assert isinstance(default_registry["rag"], RAGResearchTool)
     assert isinstance(default_registry["web_search"], WebSearchTool)
+    assert isinstance(default_registry["mcp"], MCPResearchTool)
     assert set(default_registry) == {"sql_query", "rag", "web_search", "mcp"}
 
     brave_tool = create_web_search_tool(

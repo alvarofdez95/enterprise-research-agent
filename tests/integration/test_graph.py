@@ -186,3 +186,25 @@ async def test_graph_default_registry_uses_real_rag_with_tenant_isolation() -> N
         tenant_id="beta-corp",
     )
     assert any("beta_tenant_confidential" in ev.origin_id for ev in beta_result.evidence)
+
+
+async def test_graph_runs_all_four_real_backends_in_parallel() -> None:
+    result = await run_research(
+        (
+            "Compara nuestras ventas de 2025 por región con las tendencias del mercado europeo, "
+            "los documentos internos y las cuentas CRM del cliente"
+        ),
+        llm=MockLLM(),
+        tenant_id="acme",
+    )
+
+    assert set(result.plan.tools) == {"sql_query", "web_search", "rag", "mcp"}
+    sources_returned = {ev.source_type for ev in result.evidence}
+    assert sources_returned == {"sql_query", "web_search", "rag", "mcp"}
+    assert result.citation_validation.is_valid is True
+    assert result.errors == []
+    joined_content = "\n".join(ev.content for ev in result.evidence)
+    assert "4200000" in joined_content
+    assert "ACME Industrial" in joined_content
+    assert "Beta Robotics GmbH" not in joined_content
+    assert "Project Horizon" not in joined_content

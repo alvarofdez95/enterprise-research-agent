@@ -7,9 +7,10 @@ from enterprise_research_agent.rag.embeddings import HashEmbeddings
 from enterprise_research_agent.rag.retriever import RAGRetriever
 from enterprise_research_agent.rag.store import InMemoryHybridStore, PgVectorStore, VectorStore
 from enterprise_research_agent.schemas.research import ToolName
+from enterprise_research_agent.tools.mcp import MCPResearchTool
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.rag import RAGResearchTool
-from enterprise_research_agent.tools.stubs import create_stub_tool_registry
+from enterprise_research_agent.tools.sql import SafeSQLTool
 from enterprise_research_agent.tools.web_search import (
     BraveWebSearchBackend,
     StubWebSearchBackend,
@@ -84,9 +85,11 @@ def create_tool_registry(
     *,
     documents_dir: Path | None = None,
 ) -> dict[ToolName, ResearchTool]:
-    """Assemble the default multi-source tool registry (real RAG & Web + SQL/MCP stubs)."""
+    """Assemble the complete 4-tool registry (Safe SQL, Hybrid RAG, Web Search, and MCP)."""
     active = settings or get_settings()
-    registry = create_stub_tool_registry()
-    registry["rag"] = create_rag_tool(active, documents_dir=documents_dir)
-    registry["web_search"] = create_web_search_tool(active)
-    return registry
+    return {
+        "sql_query": SafeSQLTool(),
+        "rag": create_rag_tool(active, documents_dir=documents_dir),
+        "web_search": create_web_search_tool(active),
+        "mcp": MCPResearchTool(),
+    }
