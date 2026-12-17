@@ -1,5 +1,7 @@
-"""LangGraph StateGraph assembly and high-level async runner for enterprise research."""
+"""LangGraph StateGraph assembly and high-level async runner with auditability and budgets."""
 
+import time
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -12,6 +14,7 @@ from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.graph.state import ResearchState, ToolTaskState
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
+from enterprise_research_agent.observability.audit import AuditEvent, emit_audit_event
 from enterprise_research_agent.prompts.research import (
     build_router_messages,
     build_synthesis_messages,
@@ -23,6 +26,7 @@ from enterprise_research_agent.schemas.research import (
     ResearchReport,
     ToolName,
 )
+from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.services.citations import (
     CitationValidationResult,
     validate_citations,
@@ -35,6 +39,7 @@ from enterprise_research_agent.tools.registry import create_tool_registry
 class ResearchRunResult(BaseModel):
     """Typed result returned after executing the full research graph."""
 
+    run_id: str
     query: str
     plan: ResearchPlan
     evidence: list[Evidence] = Field(default_factory=list)
@@ -43,6 +48,8 @@ class ResearchRunResult(BaseModel):
     usage: list[LLMUsage] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     steps_executed: int = Field(default=0, ge=0)
+    total_duration_ms: float = Field(default=0.0, ge=0.0)
+    audit_trail: list[AuditEvent] = Field(default_factory=list)
 
     @property
     def total_tokens(self) -> int:
@@ -60,10 +67,15 @@ def build_research_graph(
     llm: LLMClient,
     tools: Mapping[ToolName, ResearchTool],
     max_tools_per_query: int = 4,
+    budget_guard: BudgetGuard | None = None,
 ) -> CompiledStateGraph[ResearchState, None, Any, Any]:
-    """Compile the multi-source research StateGraph with parallel tool fan-out."""
+    """Compile the multi-source research StateGraph with parallel tool fan-out and guardrails."""
+    guard = budget_guard or BudgetGuard()
 
     async def router_node(state: ResearchState) -> dict[str, Any]:
+        started = time.perf_counter()
+        guard.check_steps(state["steps_executed"], upcoming_steps=1)
+
         messages = build_router_messages(state["query"])
         result = await llm.generate_structured(messages, ResearchPlan)
         plan = result.parsed
@@ -81,10 +93,26 @@ def build_research_graph(
                 reasoning=plan.reasoning,
             )
 
+        guard.check_tokens([*state["usage"], result.usage])
+        event = emit_audit_event(
+            run_id=state["run_id"],
+            event_type="router_planned",
+            node="router",
+            tenant_id=state["tenant_id"],
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            details={
+                "tools_selected": ",".join(plan.tools),
+                "tool_count": len(plan.tools),
+                "total_tokens": result.usage.total_tokens,
+                "provider": result.usage.provider,
+                "model": result.usage.model,
+            },
+        )
         return {
             "plan": plan,
             "usage": [result.usage],
             "steps_executed": 1,
+            "audit_trail": [event],
         }
 
     def fan_out_tools(state: ResearchState) -> list[Send] | str:
@@ -96,6 +124,7 @@ def build_research_graph(
             Send(
                 "execute_tool",
                 ToolTaskState(
+                    run_id=state["run_id"],
                     tool_name=tool_name,
                     sub_query=plan.sub_queries.get(tool_name, state["query"]),
                     tenant_id=state["tenant_id"],
@@ -105,55 +134,135 @@ def build_research_graph(
         ]
 
     async def execute_tool_node(state: ToolTaskState) -> dict[str, Any]:
+        started = time.perf_counter()
         tool_name = state["tool_name"]
         tool = tools.get(tool_name)
         if tool is None:
+            message = f"Tool '{tool_name}' is not registered."
+            event = emit_audit_event(
+                run_id=state["run_id"],
+                event_type="tool_failed",
+                node=f"execute_tool:{tool_name}",
+                tenant_id=state["tenant_id"],
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                status="warning",
+                details={"tool": tool_name, "error": message},
+            )
             return {
-                "errors": [f"Tool '{tool_name}' is not registered."],
+                "errors": [message],
                 "steps_executed": 1,
+                "audit_trail": [event],
             }
 
         try:
             items = await tool.run(state["sub_query"], tenant_id=state["tenant_id"])
         except Exception as exc:
+            message = f"Tool '{tool_name}' failed: {exc}"
+            event = emit_audit_event(
+                run_id=state["run_id"],
+                event_type="tool_failed",
+                node=f"execute_tool:{tool_name}",
+                tenant_id=state["tenant_id"],
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                status="error",
+                details={"tool": tool_name, "error": str(exc)},
+            )
             return {
-                "errors": [f"Tool '{tool_name}' failed: {exc}"],
+                "errors": [message],
                 "steps_executed": 1,
+                "audit_trail": [event],
             }
 
+        event = emit_audit_event(
+            run_id=state["run_id"],
+            event_type="tool_executed",
+            node=f"execute_tool:{tool_name}",
+            tenant_id=state["tenant_id"],
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            details={"tool": tool_name, "evidence_count": len(items)},
+        )
         return {
             "raw_evidence": items,
             "steps_executed": 1,
+            "audit_trail": [event],
         }
 
     def fuse_evidence_node(state: ResearchState) -> dict[str, Any]:
+        started = time.perf_counter()
+        guard.check_steps(state["steps_executed"], upcoming_steps=1)
         fused = fuse_evidence(state["raw_evidence"])
+        event = emit_audit_event(
+            run_id=state["run_id"],
+            event_type="evidence_fused",
+            node="fuse_evidence",
+            tenant_id=state["tenant_id"],
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            details={
+                "raw_count": len(state["raw_evidence"]),
+                "fused_count": len(fused),
+            },
+        )
         return {
             "fused_evidence": fused,
             "steps_executed": 1,
+            "audit_trail": [event],
         }
 
     async def synthesize_node(state: ResearchState) -> dict[str, Any]:
+        started = time.perf_counter()
+        guard.check_steps(state["steps_executed"], upcoming_steps=1)
+
         messages = build_synthesis_messages(
             state["query"],
             state["fused_evidence"],
             errors=state["errors"],
         )
         result = await llm.generate_structured(messages, ResearchReport)
+        total_tokens = guard.check_tokens([*state["usage"], result.usage])
+        event = emit_audit_event(
+            run_id=state["run_id"],
+            event_type="report_synthesized",
+            node="synthesize",
+            tenant_id=state["tenant_id"],
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            details={
+                "cited_count": len(result.parsed.cited_evidence_ids),
+                "total_tokens": total_tokens,
+                "provider": result.usage.provider,
+                "model": result.usage.model,
+            },
+        )
         return {
             "report": result.parsed,
             "usage": [result.usage],
             "steps_executed": 1,
+            "audit_trail": [event],
         }
 
     def validate_citations_node(state: ResearchState) -> dict[str, Any]:
+        started = time.perf_counter()
+        guard.check_steps(state["steps_executed"], upcoming_steps=1)
         report = state["report"]
         if report is None:
             raise RuntimeError("ResearchReport missing before citation validation.")
         validation = validate_citations(report, state["fused_evidence"])
+        event = emit_audit_event(
+            run_id=state["run_id"],
+            event_type="citations_validated",
+            node="validate_citations",
+            tenant_id=state["tenant_id"],
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            status="ok" if validation.is_valid else "warning",
+            details={
+                "is_valid": validation.is_valid,
+                "valid_cited_count": len(validation.valid_cited_ids),
+                "issue_count": len(validation.issues),
+            },
+        )
         return {
             "citation_validation": validation,
             "steps_executed": 1,
+            "audit_trail": [event],
         }
 
     builder: StateGraph[ResearchState, None, ResearchState, ResearchState] = StateGraph(
@@ -186,19 +295,41 @@ async def run_research(
     tools: Mapping[ToolName, ResearchTool] | None = None,
     settings: Settings | None = None,
     tenant_id: str | None = None,
+    budget_guard: BudgetGuard | None = None,
 ) -> ResearchRunResult:
-    """Execute an end-to-end multi-source research run and return a typed result."""
+    """Execute an end-to-end multi-source research run and return a typed auditable result."""
     active_settings = settings or get_settings()
     active_llm = llm or create_llm_client(active_settings)
     active_tools = tools if tools is not None else create_tool_registry(active_settings)
+    active_guard = budget_guard or BudgetGuard(
+        max_steps=active_settings.max_agent_steps,
+        max_tokens=active_settings.max_tokens_budget,
+    )
+
+    run_id = uuid.uuid4().hex[:12]
+    started = time.perf_counter()
+    start_event = emit_audit_event(
+        run_id=run_id,
+        event_type="run_started",
+        node="orchestrator",
+        tenant_id=tenant_id,
+        details={
+            "llm_provider": active_llm.provider,
+            "llm_model": active_llm.model,
+            "max_steps": active_guard.max_steps,
+            "max_tokens": active_guard.max_tokens,
+        },
+    )
 
     graph = build_research_graph(
         llm=active_llm,
         tools=active_tools,
         max_tools_per_query=active_settings.max_tools_per_query,
+        budget_guard=active_guard,
     )
 
     initial_state: ResearchState = {
+        "run_id": run_id,
         "query": query,
         "tenant_id": tenant_id,
         "plan": None,
@@ -209,8 +340,22 @@ async def run_research(
         "usage": [],
         "errors": [],
         "steps_executed": 0,
+        "audit_trail": [start_event],
     }
-    final_state = await graph.ainvoke(initial_state)
+
+    try:
+        final_state = await graph.ainvoke(initial_state)
+    except BudgetExceededError as exc:
+        emit_audit_event(
+            run_id=run_id,
+            event_type="budget_exceeded",
+            node="orchestrator",
+            tenant_id=tenant_id,
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            status="error",
+            details={"reason": str(exc)},
+        )
+        raise
 
     plan = final_state["plan"]
     report = final_state["report"]
@@ -218,7 +363,23 @@ async def run_research(
     if plan is None or report is None or validation is None:
         raise RuntimeError("Research graph terminated without producing complete artifacts.")
 
+    total_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    end_event = emit_audit_event(
+        run_id=run_id,
+        event_type="run_completed",
+        node="orchestrator",
+        tenant_id=tenant_id,
+        duration_ms=total_duration_ms,
+        status="ok" if validation.is_valid and not final_state["errors"] else "warning",
+        details={
+            "steps_executed": final_state["steps_executed"],
+            "total_tokens": sum(u.total_tokens for u in final_state["usage"]),
+            "error_count": len(final_state["errors"]),
+        },
+    )
+
     return ResearchRunResult(
+        run_id=run_id,
         query=query,
         plan=plan,
         evidence=final_state["fused_evidence"],
@@ -227,4 +388,6 @@ async def run_research(
         usage=final_state["usage"],
         errors=final_state["errors"],
         steps_executed=final_state["steps_executed"],
+        total_duration_ms=total_duration_ms,
+        audit_trail=[*final_state["audit_trail"], end_event],
     )

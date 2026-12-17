@@ -1,0 +1,59 @@
+"""HTTP request and response models for the FastAPI interface."""
+
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+from enterprise_research_agent.observability.audit import AuditEvent
+from enterprise_research_agent.schemas.research import Evidence, ResearchPlan, ResearchReport
+from enterprise_research_agent.services.citations import CitationValidationResult
+
+
+class ResearchRequest(BaseModel):
+    """Input payload for POST /research."""
+
+    query: str = Field(min_length=1, max_length=2000)
+    tenant_id: str | None = Field(default=None, max_length=128)
+    include_markdown: bool = True
+    include_audit_trail: bool = True
+
+    @field_validator("query")
+    @classmethod
+    def _strip_query(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("query cannot be blank.")
+        return stripped
+
+
+class ResearchResponse(BaseModel):
+    """Structured response returned by POST /research."""
+
+    run_id: str
+    query: str
+    plan: ResearchPlan
+    evidence: list[Evidence]
+    report: ResearchReport
+    citation_validation: CitationValidationResult
+    total_tokens: int
+    steps_executed: int
+    total_duration_ms: float
+    errors: list[str] = Field(default_factory=list)
+    markdown: str | None = None
+    audit_trail: list[AuditEvent] = Field(default_factory=list)
+
+
+class HealthResponse(BaseModel):
+    """Redacted readiness response returned by GET /health."""
+
+    status: Literal["ok"] = "ok"
+    version: str
+    config: dict[str, object]
+
+
+class GraphStructureResponse(BaseModel):
+    """Live compiled LangGraph topology returned by GET /graph."""
+
+    nodes: list[str]
+    edges: list[tuple[str, str]]
+    mermaid: str

@@ -35,7 +35,7 @@ Report Synthesis + Deterministic Citation Validator [E#]
 - [x] **Paso 3:** Orquestación LangGraph con ejecución paralela multi-fuente (`Send`), fusión de evidencias con etiquetas de confianza y validador determinista de citas `[E#]`.
 - [x] **Paso 4:** Pipeline RAG híbrido (`data/documents/` con metadatos `tenant_id` / `data_subject_id`, aislamiento multi-tenant, borrado RGPD Art. 17 verificable y adaptador opcional `pgvector`) + herramienta de búsqueda web (`Stub`, `Brave`, `Tavily`).
 - [x] **Paso 5:** Políticas de seguridad (`SQLGuard` por AST + `ToolPolicy` contra *Shadow MCP*, *Excessive Agency* y *Tool Poisoning*), herramienta SQL de solo lectura (`SafeSQLTool`) y servidor MCP real con el SDK oficial v2 (`MCPServer` + `ToolAnnotations`).
-- [ ] **Paso 6:** Observabilidad JSON auditable, límites de presupuesto, CLI completo y API FastAPI.
+- [x] **Paso 6:** Observabilidad JSON auditable con redacción de secretos (trazabilidad estilo AESIA), `BudgetGuard` contra consumo ilimitado (pasos/tokens), CLI con `--audit-logs` y API FastAPI (`POST /research`, `GET /health`, `GET /graph`).
 - [ ] **Paso 7:** Dataset de evaluación con métricas reales medidas automáticamente y entorno Docker Compose (`pgvector`).
 
 ## Instalación y uso local
@@ -62,8 +62,11 @@ uv run enterprise-research-agent --check-config
 # 4. Ejecutar el grafo multi-fuente en modo offline (stubs deterministas)
 uv run enterprise-research-agent "Compara ventas de 2025 con tendencias del mercado europeo y documentos internos"
 
-# Salida estructurada en JSON (incluye plan, evidencias, citas validadas y tokens)
+# Salida estructurada en JSON (incluye plan, evidencias, citas validadas, tokens y audit_trail)
 uv run enterprise-research-agent "Compara ventas con documentos internos" --json
+
+# Arrancar API HTTP FastAPI (Swagger en http://127.0.0.1:8000/docs)
+uv run enterprise-research-api
 ```
 
 Si quieres activar proveedores externos más adelante, copia `.env.example` a `.env` y rellena únicamente las variables del proveedor seleccionado.

@@ -10,6 +10,8 @@ from pydantic import ValidationError
 from enterprise_research_agent import __version__
 from enterprise_research_agent.config import get_settings
 from enterprise_research_agent.graph import run_research
+from enterprise_research_agent.observability import configure_json_logging
+from enterprise_research_agent.security import BudgetExceededError
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="output_json",
         help="Emit the full structured ResearchRunResult as JSON instead of Markdown.",
+    )
+    parser.add_argument(
+        "--audit-logs",
+        action="store_true",
+        help="Stream single-line JSON audit events during execution.",
     )
     parser.add_argument(
         "--version",
@@ -68,7 +75,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Configuration error:\n{exc}")
             return 1
 
-        result = asyncio.run(run_research(args.query, settings=settings, tenant_id=args.tenant_id))
+        if args.audit_logs:
+            configure_json_logging(settings.log_level)
+
+        try:
+            result = asyncio.run(
+                run_research(args.query, settings=settings, tenant_id=args.tenant_id)
+            )
+        except BudgetExceededError as exc:
+            print(f"Budget exceeded: {exc}")
+            return 2
+
         if args.output_json:
             print(result.model_dump_json(indent=2))
         else:
