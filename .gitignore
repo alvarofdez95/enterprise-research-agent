@@ -5,31 +5,16 @@ __pycache__/
 *.so
 .Python
 build/
-develop-eggs/
 dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-pip-wheel-metadata/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
 
-# Virtual Environment
+# Virtual Environments
+.venv/
 venv/
 ENV/
 env/
-.venv
 
-# IDE
+# IDE & OS
 .vscode/
 .idea/
 *.swp
@@ -37,37 +22,31 @@ env/
 *~
 .DS_Store
 
-# Environment variables
+# Environment variables & secrets
 .env
 .env.local
 .env.*.local
-
-# API Keys and secrets
-config/secrets.yaml
-config/credentials.json
 .secrets/
+*.pem
+*.key
 
-# Data
+# Local data artifacts (keep tracked sample fixtures)
 data/raw/
 data/processed/
-data/*.csv
-data/*.json
 
 # Logs
 logs/
 *.log
 
-# Jupyter
-.ipynb_checkpoints/
-*.ipynb_checkpoints
-
-# Testing
+# Testing, Linting & Type Checking
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 htmlcov/
 .coverage
-.tox/
+coverage.xml
 
-# LLM-specific
+# LLM caches & local vector stores
 .langsmith/
 .cache/
 embeddings/

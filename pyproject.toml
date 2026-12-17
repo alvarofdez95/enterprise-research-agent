@@ -1,48 +1,52 @@
 [build-system]
-requires = ["setuptools>=45", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
 
 [project]
 name = "enterprise-research-agent"
 version = "0.1.0"
-description = "Agente de investigación empresarial que combina búsqueda web, RAG, SQL y MCP"
+description = "Enterprise research agent combining multi-source routing (RAG, SQL, Web, MCP) with verifiable citations and security controls."
 readme = "README.md"
-requires-python = ">=3.10"
-license = {text = "MIT"}
-authors = [{name = "Álvaro Fernández", email = "alvaropenk@gmail.com"}]
-
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Álvaro Fernández", email = "alvaropenk@gmail.com" }]
 dependencies = [
-    "langchain>=0.1.0",
-    "langgraph>=0.0.20",
-    "langchain-community>=0.0.10",
-    "python-dotenv>=1.0.0",
-    "pydantic>=2.0.0",
-    "pydantic-settings>=2.0.0",
-    "anthropic>=0.21.0",
-    "sqlalchemy>=2.0.0",
-    "psycopg2-binary>=2.9.0",
-    "requests>=2.31.0",
-    "beautifulsoup4>=4.12.0",
-    "httpx>=0.25.0",
-    "langsmith>=0.1.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.0",
 ]
 
-[project.optional-dependencies]
+[project.scripts]
+enterprise-research-agent = "enterprise_research_agent.cli:main"
+
+[dependency-groups]
 dev = [
-    "pytest>=7.4.0",
-    "pytest-asyncio>=0.21.0",
-    "pytest-cov>=4.1.0",
-    "black>=23.0.0",
-    "ruff>=0.1.0",
-    "mypy>=1.5.0",
-    "ipython>=8.0.0",
-    "jupyter>=1.0.0",
+    "mypy>=1.11.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.6.0",
 ]
 
-[tool.black]
-line-length = 100
-target-version = ["py310"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/enterprise_research_agent"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+packages = ["enterprise_research_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers"
