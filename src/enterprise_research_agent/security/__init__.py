@@ -1,5 +1,6 @@
-"""Injectable security policies for SQL validation and MCP tool governance."""
+"""Injectable security policies for SQL validation, MCP governance, and budget ceilings."""
 
+from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.security.mcp_policy import (
     MCPPolicyViolation,
     MCPToolDescriptor,
@@ -8,6 +9,8 @@ from enterprise_research_agent.security.mcp_policy import (
 from enterprise_research_agent.security.sql_guard import SQLGuard, SQLPolicyViolation
 
 __all__ = [
+    "BudgetExceededError",
+    "BudgetGuard",
     "MCPPolicyViolation",
     "MCPToolDescriptor",
     "SQLGuard",

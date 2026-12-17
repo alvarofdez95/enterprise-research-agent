@@ -3,6 +3,7 @@
 import operator
 from typing import Annotated, TypedDict
 
+from enterprise_research_agent.observability.audit import AuditEvent
 from enterprise_research_agent.schemas.llm import LLMUsage
 from enterprise_research_agent.schemas.research import (
     Evidence,
@@ -16,6 +17,7 @@ from enterprise_research_agent.services.citations import CitationValidationResul
 class ToolTaskState(TypedDict):
     """Input payload dispatched to each parallel tool worker via LangGraph Send."""
 
+    run_id: str
     tool_name: ToolName
     sub_query: str
     tenant_id: str | None
@@ -24,6 +26,7 @@ class ToolTaskState(TypedDict):
 class ResearchState(TypedDict):
     """Shared state flowing through router, parallel workers, fusion, synthesis, and validation."""
 
+    run_id: str
     query: str
     tenant_id: str | None
     plan: ResearchPlan | None
@@ -34,3 +37,4 @@ class ResearchState(TypedDict):
     usage: Annotated[list[LLMUsage], operator.add]
     errors: Annotated[list[str], operator.add]
     steps_executed: Annotated[int, operator.add]
+    audit_trail: Annotated[list[AuditEvent], operator.add]

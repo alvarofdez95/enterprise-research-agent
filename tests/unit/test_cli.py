@@ -84,3 +84,17 @@ def test_cli_runs_research_query_in_markdown_and_json_modes(
     assert payload["citation_validation"]["is_valid"] is True
     assert payload["plan"]["tools"] == ["sql_query", "rag"]
     assert all(item["tenant_id"] in {None, "tenant-1"} for item in payload["evidence"])
+    assert payload["audit_trail"]
+
+
+def test_cli_returns_exit_code_2_when_budget_exceeded(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("MAX_AGENT_STEPS", "2")
+    get_settings.cache_clear()
+
+    exit_code = main(["Compara ventas con documentos internos", "--audit-logs"])
+    out = capsys.readouterr().out
+    assert exit_code == 2
+    assert "Budget exceeded" in out
