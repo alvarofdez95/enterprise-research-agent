@@ -1,6 +1,7 @@
 """Command-line interface for Enterprise Research Agent."""
 
 import argparse
+import asyncio
 import json
 from collections.abc import Sequence
 
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 
 from enterprise_research_agent import __version__
 from enterprise_research_agent.config import get_settings
+from enterprise_research_agent.graph import run_research
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -15,6 +17,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="enterprise-research-agent",
         description="Enterprise research agent with multi-source routing and verifiable citations.",
+    )
+    parser.add_argument(
+        "query",
+        nargs="?",
+        help="Research question to investigate across configured sources.",
+    )
+    parser.add_argument(
+        "--tenant-id",
+        default=None,
+        help="Optional tenant identifier propagated to retrieval tools.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="output_json",
+        help="Emit the full structured ResearchRunResult as JSON instead of Markdown.",
     )
     parser.add_argument(
         "--version",
@@ -41,6 +59,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Configuration error:\n{exc}")
             return 1
         print(json.dumps(settings.public_summary(), indent=2))
+        return 0
+
+    if args.query:
+        try:
+            settings = get_settings()
+        except ValidationError as exc:
+            print(f"Configuration error:\n{exc}")
+            return 1
+
+        result = asyncio.run(run_research(args.query, settings=settings, tenant_id=args.tenant_id))
+        if args.output_json:
+            print(result.model_dump_json(indent=2))
+        else:
+            print(result.to_markdown())
         return 0
 
     parser.print_help()

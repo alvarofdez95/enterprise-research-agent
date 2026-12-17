@@ -1,0 +1,168 @@
+"""Integration tests for the parallel LangGraph research pipeline."""
+
+import asyncio
+import time
+
+from enterprise_research_agent.config import Settings
+from enterprise_research_agent.graph import run_research
+from enterprise_research_agent.llm import MockLLM
+from enterprise_research_agent.schemas import (
+    Citation,
+    Evidence,
+    ResearchPlan,
+    ResearchReport,
+    ToolName,
+)
+from enterprise_research_agent.tools import (
+    ResearchTool,
+    StubResearchTool,
+    create_stub_tool_registry,
+)
+
+
+class _DelayedTool:
+    def __init__(self, name: ToolName, delay_seconds: float, origin_id: str) -> None:
+        self.name = name
+        self._delay = delay_seconds
+        self._origin_id = origin_id
+
+    async def run(self, query: str, *, tenant_id: str | None = None) -> list[Evidence]:
+        await asyncio.sleep(self._delay)
+        return [
+            Evidence(
+                evidence_id="E1",
+                source_type=self.name,
+                title=f"Result from {self.name}",
+                content=f"Evidence for {query}",
+                origin_id=self._origin_id,
+                url="https://example.eu/delayed" if self.name == "web_search" else None,
+                trust_level="external_untrusted"
+                if self.name == "web_search"
+                else "verified_internal",
+                tenant_id=tenant_id,
+            )
+        ]
+
+
+class _FailingTool:
+    def __init__(self, name: ToolName) -> None:
+        self.name = name
+
+    async def run(self, query: str, *, tenant_id: str | None = None) -> list[Evidence]:
+        del query, tenant_id
+        raise RuntimeError("Simulated upstream timeout")
+
+
+async def test_graph_runs_multisource_tools_in_parallel_and_validates_citations() -> None:
+    tools: dict[ToolName, ResearchTool] = {
+        "sql_query": _DelayedTool("sql_query", 0.08, "sql:sales"),
+        "web_search": _DelayedTool("web_search", 0.08, "https://example.eu/delayed"),
+        "rag": _DelayedTool("rag", 0.08, "doc:memo"),
+    }
+
+    started = time.perf_counter()
+    result = await run_research(
+        "Compara ventas de 2025 con tendencias del mercado europeo y documentos internos",
+        llm=MockLLM(),
+        tools=tools,
+        tenant_id="tenant-acme",
+    )
+    elapsed = time.perf_counter() - started
+
+    assert result.plan.tools == ["sql_query", "web_search", "rag"]
+    # 3 tools sleeping 80ms each should complete well under sequential 240ms when run concurrently.
+    assert elapsed < 0.21
+    assert len(result.evidence) == 3
+    assert [ev.evidence_id for ev in result.evidence] == ["E1", "E2", "E3"]
+    assert all(ev.tenant_id == "tenant-acme" for ev in result.evidence)
+    assert result.citation_validation.is_valid is True
+    assert result.errors == []
+    assert result.total_tokens > 0
+    assert result.steps_executed == 7  # router + 3 parallel tools + fuse + synthesize + validate
+
+
+async def test_graph_handles_partial_tool_failure_and_unregistered_tool_gracefully() -> None:
+    registry = create_stub_tool_registry()
+    registry["sql_query"] = _FailingTool("sql_query")
+    del registry["mcp"]
+
+    plan = ResearchPlan(
+        query="Combine CRM, SQL, and internal docs",
+        tools=["sql_query", "rag", "mcp"],
+        reasoning="Test resilience on failed and missing tools.",
+    )
+    result = await run_research(
+        "Combine CRM, SQL, and internal docs",
+        llm=MockLLM(structured_responses={ResearchPlan: plan}),
+        tools=registry,
+    )
+
+    assert len(result.evidence) == 1
+    assert result.evidence[0].source_type == "rag"
+    assert len(result.errors) == 2
+    assert any("sql_query" in err and "Simulated upstream timeout" in err for err in result.errors)
+    assert any("mcp" in err and "not registered" in err for err in result.errors)
+    assert result.citation_validation.is_valid is True
+
+
+async def test_graph_enforces_max_tools_per_query_cap() -> None:
+    four_tool_plan = ResearchPlan(
+        query="Check everything",
+        tools=["sql_query", "web_search", "rag", "mcp"],
+        sub_queries={
+            "sql_query": "sales",
+            "web_search": "market",
+            "rag": "docs",
+            "mcp": "crm",
+        },
+        reasoning="Requested all 4 sources.",
+    )
+    settings = Settings(max_tools_per_query=2)
+    result = await run_research(
+        "Check everything",
+        llm=MockLLM(structured_responses={ResearchPlan: four_tool_plan}),
+        tools=create_stub_tool_registry(),
+        settings=settings,
+    )
+
+    assert result.plan.tools == ["sql_query", "web_search"]
+    assert len(result.evidence) == 2
+
+
+async def test_graph_flags_hallucinated_citations_from_llm() -> None:
+    hallucinated_report = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Based on [E1] and nonexistent [E99].",
+        key_findings=[
+            Citation(evidence_id="E1", claim="Valid finding."),
+            Citation(evidence_id="E99", claim="Fabricated citation."),
+        ],
+        analysis="Fabricated analysis.",
+    )
+    result = await run_research(
+        "Sales analysis",
+        llm=MockLLM(structured_responses={ResearchReport: hallucinated_report}),
+        tools={
+            "rag": StubResearchTool(
+                name="rag",
+                title="Memo",
+                content="Real memo.",
+                origin_id="doc:real",
+                trust_level="internal_unverified",
+            ),
+            "web_search": StubResearchTool(
+                name="web_search",
+                title="Web",
+                content="Real web.",
+                origin_id="https://example.eu/real",
+                url="https://example.eu/real",
+                trust_level="external_untrusted",
+            ),
+        },
+    )
+
+    assert result.citation_validation.is_valid is False
+    assert any(
+        issue.code == "unknown_evidence_id" and issue.evidence_id == "E99"
+        for issue in result.citation_validation.issues
+    )

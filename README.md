@@ -32,7 +32,7 @@ Report Synthesis + Deterministic Citation Validator [E#]
 
 - [x] **Paso 1:** Estructura `src/`, gestión con `uv`, configuración Pydantic v2 (*lazy* + `SecretStr`), CLI de diagnóstico y CI en GitHub Actions (`ruff`, `mypy`, `pytest`).
 - [x] **Paso 2:** Esquemas de dominio (`ResearchPlan`, `Evidence`, `ResearchReport`) y protocolo `LLMClient` (`MockLLM`, `AnthropicLLM`, `OpenAICompatibleLLM` y fábrica).
-- [ ] **Paso 3:** Orquestación LangGraph con ejecución paralela multi-fuente, fusión de evidencias y validador determinista de citas `[E#]`.
+- [x] **Paso 3:** Orquestación LangGraph con ejecución paralela multi-fuente (`Send`), fusión de evidencias con etiquetas de confianza y validador determinista de citas `[E#]`.
 - [ ] **Paso 4:** Pipeline RAG con metadatos (`tenant_id`, `data_subject_id`) y herramienta de búsqueda web.
 - [ ] **Paso 5:** Herramienta SQL segura de solo lectura y servidor MCP local con el SDK oficial.
 - [ ] **Paso 6:** Observabilidad JSON auditable, límites de presupuesto, CLI completo y API FastAPI.
@@ -57,6 +57,12 @@ uv sync
 
 # 3. Verificar configuración activa (modo offline seguro por defecto)
 uv run enterprise-research-agent --check-config
+
+# 4. Ejecutar el grafo multi-fuente en modo offline (stubs deterministas)
+uv run enterprise-research-agent "Compara ventas de 2025 con tendencias del mercado europeo y documentos internos"
+
+# Salida estructurada en JSON (incluye plan, evidencias, citas validadas y tokens)
+uv run enterprise-research-agent "Compara ventas con documentos internos" --json
 ```
 
 Si quieres activar proveedores externos más adelante, copia `.env.example` a `.env` y rellena únicamente las variables del proveedor seleccionado.

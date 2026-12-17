@@ -18,6 +18,7 @@ from enterprise_research_agent.schemas.research import (
 TModel = TypeVar("TModel", bound=BaseModel)
 
 _EVIDENCE_REF_RE = re.compile(r"\b(E[1-9]\d*)\b")
+_EVIDENCE_TAG_RE = re.compile(r'<evidence\s+id="(E[1-9]\d*)"')
 
 _ROUTING_RULES: tuple[tuple[ToolName, tuple[str, ...]], ...] = (
     (
@@ -206,10 +207,25 @@ class MockLLM:
         )
 
     @staticmethod
+    def _extract_research_question(user_message: str) -> str:
+        match = re.search(
+            r"Research question:\s*\n(.+?)(?:\n\nRetrieved evidence:|\Z)",
+            user_message,
+            flags=re.DOTALL,
+        )
+        if match:
+            return match.group(1).strip()
+        return user_message.strip() or "general research query"
+
+    @staticmethod
     def _build_deterministic_report(messages: Sequence[LLMMessage]) -> ResearchReport:
-        user_query = _extract_last_user_message(messages) or "general research query"
+        raw_user_message = _extract_last_user_message(messages)
+        user_query = MockLLM._extract_research_question(raw_user_message)
         all_text = "\n".join(m.content for m in messages)
-        found_ids = list(dict.fromkeys(_EVIDENCE_REF_RE.findall(all_text)))
+        if "<evidence_set" in all_text:
+            found_ids = list(dict.fromkeys(_EVIDENCE_TAG_RE.findall(all_text)))
+        else:
+            found_ids = list(dict.fromkeys(_EVIDENCE_REF_RE.findall(all_text)))
 
         findings = [
             Citation(
