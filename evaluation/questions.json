@@ -2,18 +2,18 @@
   {
     "case_id": "Q01",
     "query": "¿Cuál fue nuestra facturación de ventas por región en 2025?",
-    "tenant_id": null,
+    "tenant_id": "acme",
     "expected_tools": ["sql_query"],
     "expected_substrings": ["North", "4200000"],
-    "forbidden_substrings": ["Project Horizon", "Beta Robotics GmbH"]
+    "forbidden_substrings": ["Project Horizon", "Beta Robotics GmbH", "1360000"]
   },
   {
     "case_id": "Q02",
     "query": "Compara el crecimiento YoY de ventas entre 2024 y 2025 por región",
-    "tenant_id": null,
+    "tenant_id": "acme",
     "expected_tools": ["sql_query"],
     "expected_substrings": ["18.0", "9.2"],
-    "forbidden_substrings": ["Project Horizon"]
+    "forbidden_substrings": ["Project Horizon", "1360000", "29.5"]
   },
   {
     "case_id": "Q03",
@@ -50,10 +50,10 @@
   {
     "case_id": "Q07",
     "query": "Compare our 2025 regional sales revenue with current European market trends",
-    "tenant_id": null,
+    "tenant_id": "acme",
     "expected_tools": ["sql_query", "web_search"],
     "expected_substrings": ["4200000", "12% YoY"],
-    "forbidden_substrings": ["Project Horizon"]
+    "forbidden_substrings": ["Project Horizon", "1360000"]
   },
   {
     "case_id": "Q08",

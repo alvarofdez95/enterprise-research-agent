@@ -60,6 +60,7 @@ def test_eval_cli_outputs_markdown_json_and_enforces_gates(
     bad_case = EvalCase(
         case_id="FAIL01",
         query="¿Cuál fue nuestra facturación de ventas por región en 2025?",
+        tenant_id="acme",
         expected_tools=["mcp"],  # intentionally wrong expected tool
         forbidden_substrings=["4200000"],  # intentionally triggers isolation gate
     )
