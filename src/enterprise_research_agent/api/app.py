@@ -1,8 +1,13 @@
 """FastAPI application exposing research execution, health checks, and graph topology."""
 
-from collections.abc import Mapping
+import asyncio
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, status
+from langgraph.graph.state import CompiledStateGraph
 
 from enterprise_research_agent import __version__
 from enterprise_research_agent.api.schemas import (
@@ -13,11 +18,40 @@ from enterprise_research_agent.api.schemas import (
 )
 from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.graph.builder import build_research_graph, run_research
-from enterprise_research_agent.llm.mock import MockLLM
+from enterprise_research_agent.graph.state import ResearchState
+from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
 from enterprise_research_agent.schemas.research import ToolName
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.tools.protocol import ResearchTool
+from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
+
+
+@dataclass(slots=True)
+class _AppRuntime:
+    """Cached application-scoped dependencies initialized once per app lifecycle."""
+
+    settings: Settings
+    llm: LLMClient
+    tools: Mapping[ToolName, ResearchTool]
+    budget_guard: BudgetGuard
+    graph: CompiledStateGraph[ResearchState, None, Any, Any]
+    graph_topology: GraphStructureResponse
+    owns_tools: bool
+
+
+def _compute_graph_topology(
+    compiled: CompiledStateGraph[ResearchState, None, Any, Any],
+) -> GraphStructureResponse:
+    """Extract sorted nodes, edges, and Mermaid representation from a compiled graph."""
+    drawable = compiled.get_graph()
+    nodes = sorted(drawable.nodes.keys())
+    edges = sorted((edge.source, edge.target) for edge in drawable.edges)
+    return GraphStructureResponse(
+        nodes=nodes,
+        edges=edges,
+        mermaid=drawable.draw_mermaid(),
+    )
 
 
 def create_app(
@@ -28,6 +62,61 @@ def create_app(
     budget_guard: BudgetGuard | None = None,
 ) -> FastAPI:
     """Create the FastAPI application without eagerly loading environment secrets at import time."""
+    init_lock = asyncio.Lock()
+
+    async def _ensure_runtime(application: FastAPI) -> _AppRuntime:
+        existing = getattr(application.state, "runtime", None)
+        if isinstance(existing, _AppRuntime):
+            return existing
+
+        async with init_lock:
+            existing = getattr(application.state, "runtime", None)
+            if isinstance(existing, _AppRuntime):
+                return existing
+
+            active_settings = settings or get_settings()
+            active_llm = llm or create_llm_client(active_settings)
+            owns_tools = tools is None
+            active_tools = tools if tools is not None else create_tool_registry(active_settings)
+            active_guard = budget_guard or BudgetGuard(
+                max_steps=active_settings.max_agent_steps,
+                max_tokens=active_settings.max_tokens_budget,
+            )
+            compiled_graph = build_research_graph(
+                llm=active_llm,
+                tools=active_tools,
+                max_tools_per_query=active_settings.max_tools_per_query,
+                budget_guard=active_guard,
+            )
+            runtime = _AppRuntime(
+                settings=active_settings,
+                llm=active_llm,
+                tools=active_tools,
+                budget_guard=active_guard,
+                graph=compiled_graph,
+                graph_topology=_compute_graph_topology(compiled_graph),
+                owns_tools=owns_tools,
+            )
+            application.state.runtime = runtime
+            application.state.settings = active_settings
+            application.state.llm = active_llm
+            application.state.tools = active_tools
+            application.state.budget_guard = active_guard
+            application.state.graph = compiled_graph
+            return runtime
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        runtime = await _ensure_runtime(application)
+        try:
+            yield
+        finally:
+            if runtime.owns_tools:
+                close_tool_registry(runtime.tools)
+            for attr in ("runtime", "settings", "llm", "tools", "budget_guard", "graph"):
+                if hasattr(application.state, attr):
+                    delattr(application.state, attr)
+
     application = FastAPI(
         title="Enterprise Research Agent API",
         version=__version__,
@@ -35,9 +124,13 @@ def create_app(
             "Multi-source enterprise research agent with parallel LangGraph orchestration, "
             "verifiable citations, tenant isolation, and structured audit trails."
         ),
+        lifespan=lifespan,
     )
 
     def _active_settings() -> Settings:
+        cached = getattr(application.state, "settings", None)
+        if isinstance(cached, Settings):
+            return cached
         return settings or get_settings()
 
     @application.get("/health", response_model=HealthResponse, tags=["system"])
@@ -51,27 +144,21 @@ def create_app(
 
     @application.get("/graph", response_model=GraphStructureResponse, tags=["system"])
     async def graph_topology() -> GraphStructureResponse:
-        compiled = build_research_graph(llm=MockLLM(), tools={})
-        drawable = compiled.get_graph()
-        nodes = sorted(drawable.nodes.keys())
-        edges = sorted((edge.source, edge.target) for edge in drawable.edges)
-        return GraphStructureResponse(
-            nodes=nodes,
-            edges=edges,
-            mermaid=drawable.draw_mermaid(),
-        )
+        runtime = await _ensure_runtime(application)
+        return runtime.graph_topology
 
     @application.post("/research", response_model=ResearchResponse, tags=["research"])
     async def research(payload: ResearchRequest) -> ResearchResponse:
-        active = _active_settings()
+        runtime = await _ensure_runtime(application)
         try:
             result = await run_research(
                 payload.query,
-                llm=llm,
-                tools=tools,
-                settings=active,
+                llm=runtime.llm,
+                tools=runtime.tools,
+                settings=runtime.settings,
                 tenant_id=payload.tenant_id,
-                budget_guard=budget_guard,
+                budget_guard=runtime.budget_guard,
+                graph=runtime.graph,
             )
         except BudgetExceededError as exc:
             raise HTTPException(

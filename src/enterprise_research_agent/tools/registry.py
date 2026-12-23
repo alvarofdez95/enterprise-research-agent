@@ -1,5 +1,6 @@
 """Factory assembling the configured ResearchTool registry from Settings."""
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from enterprise_research_agent.config import Settings, get_settings
@@ -93,3 +94,11 @@ def create_tool_registry(
         "web_search": create_web_search_tool(active),
         "mcp": MCPResearchTool(),
     }
+
+
+def close_tool_registry(tools: Mapping[ToolName, ResearchTool]) -> None:
+    """Release resources held by any tool in the registry that exposes a close() hook."""
+    for tool in tools.values():
+        close_fn = getattr(tool, "close", None)
+        if callable(close_fn):
+            close_fn()

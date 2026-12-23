@@ -1,10 +1,20 @@
 """Integration tests for the FastAPI HTTP interface (/health, /graph, /research)."""
 
+import importlib
+import sqlite3
+from typing import Any
+
 import httpx
+import pytest
 
 from enterprise_research_agent.api import create_app
 from enterprise_research_agent.config import Settings
+from enterprise_research_agent.graph import builder as graph_builder_module
+from enterprise_research_agent.rag.retriever import RAGRetriever
 from enterprise_research_agent.security import BudgetGuard
+from enterprise_research_agent.tools import SafeSQLTool, create_stub_tool_registry
+
+api_app_module = importlib.import_module("enterprise_research_agent.api.app")
 
 
 async def test_health_and_graph_endpoints_return_redacted_status_and_mermaid() -> None:
@@ -70,3 +80,165 @@ async def test_research_endpoint_returns_429_when_budget_exceeded_and_422_on_bla
         )
         assert budget_res.status_code == 429
         assert "budget exceeded" in budget_res.json()["detail"].lower()
+
+
+async def test_lifespan_builds_tools_and_graph_once_across_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_calls = 0
+    graph_calls = 0
+    ingest_calls = 0
+
+    real_create_registry = api_app_module.create_tool_registry
+    real_build_graph = api_app_module.build_research_graph
+    real_ingest_directory = RAGRetriever.ingest_directory
+
+    def _counting_registry(*args: Any, **kwargs: Any) -> Any:
+        nonlocal registry_calls
+        registry_calls += 1
+        return real_create_registry(*args, **kwargs)
+
+    def _counting_graph(*args: Any, **kwargs: Any) -> Any:
+        nonlocal graph_calls
+        graph_calls += 1
+        return real_build_graph(*args, **kwargs)
+
+    async def _counting_ingest(self: RAGRetriever, *args: Any, **kwargs: Any) -> int:
+        nonlocal ingest_calls
+        ingest_calls += 1
+        return await real_ingest_directory(self, *args, **kwargs)
+
+    monkeypatch.setattr(api_app_module, "create_tool_registry", _counting_registry)
+    monkeypatch.setattr(graph_builder_module, "create_tool_registry", _counting_registry)
+    monkeypatch.setattr(api_app_module, "build_research_graph", _counting_graph)
+    monkeypatch.setattr(graph_builder_module, "build_research_graph", _counting_graph)
+    monkeypatch.setattr(RAGRetriever, "ingest_directory", _counting_ingest)
+
+    application = create_app(settings=Settings())
+    assert registry_calls == 0
+    assert graph_calls == 0
+
+    sql_tool_ref: SafeSQLTool | None = None
+    async with application.router.lifespan_context(application):
+        assert registry_calls == 1
+        assert graph_calls == 1
+        assert ingest_calls == 0
+        assert hasattr(application.state, "tools")
+        assert hasattr(application.state, "graph")
+        assert isinstance(application.state.tools["sql_query"], SafeSQLTool)
+        sql_tool_ref = application.state.tools["sql_query"]
+
+        transport = httpx.ASGITransport(app=application)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            first_res = await client.post(
+                "/research",
+                json={
+                    "query": "Compara ventas de 2025 con documentos internos",
+                    "tenant_id": "acme",
+                },
+            )
+            second_res = await client.post(
+                "/research",
+                json={
+                    "query": "Check internal documents about Project Horizon acquisition",
+                    "tenant_id": "beta-corp",
+                },
+            )
+            first_graph = await client.get("/graph")
+            second_graph = await client.get("/graph")
+
+        assert first_res.status_code == 200
+        assert second_res.status_code == 200
+        assert any(
+            "beta_tenant_confidential" in ev["origin_id"] for ev in second_res.json()["evidence"]
+        )
+        assert first_graph.status_code == 200
+        assert second_graph.status_code == 200
+        assert first_graph.json() == second_graph.json()
+        assert registry_calls == 1
+        assert graph_calls == 1
+        assert ingest_calls == 1
+
+    assert not hasattr(application.state, "tools")
+    assert not hasattr(application.state, "graph")
+    assert sql_tool_ref is not None
+    with pytest.raises(sqlite3.ProgrammingError):
+        sql_tool_ref.execute_sql("SELECT COUNT(*) FROM regions")
+
+
+async def test_graph_and_research_do_not_recompile_without_lifespan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_calls = 0
+    graph_calls = 0
+    ingest_calls = 0
+
+    real_create_registry = api_app_module.create_tool_registry
+    real_build_graph = api_app_module.build_research_graph
+    real_ingest_directory = RAGRetriever.ingest_directory
+
+    def _counting_registry(*args: Any, **kwargs: Any) -> Any:
+        nonlocal registry_calls
+        registry_calls += 1
+        return real_create_registry(*args, **kwargs)
+
+    def _counting_graph(*args: Any, **kwargs: Any) -> Any:
+        nonlocal graph_calls
+        graph_calls += 1
+        return real_build_graph(*args, **kwargs)
+
+    async def _counting_ingest(self: RAGRetriever, *args: Any, **kwargs: Any) -> int:
+        nonlocal ingest_calls
+        ingest_calls += 1
+        return await real_ingest_directory(self, *args, **kwargs)
+
+    monkeypatch.setattr(api_app_module, "create_tool_registry", _counting_registry)
+    monkeypatch.setattr(graph_builder_module, "create_tool_registry", _counting_registry)
+    monkeypatch.setattr(api_app_module, "build_research_graph", _counting_graph)
+    monkeypatch.setattr(graph_builder_module, "build_research_graph", _counting_graph)
+    monkeypatch.setattr(RAGRetriever, "ingest_directory", _counting_ingest)
+
+    application = create_app(settings=Settings())
+    transport = httpx.ASGITransport(app=application)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        g1 = await client.get("/graph")
+        g2 = await client.get("/graph")
+        r1 = await client.post(
+            "/research",
+            json={"query": "Resume documentos internos de ventas", "tenant_id": "acme"},
+        )
+        r2 = await client.post(
+            "/research",
+            json={"query": "Resume politica interna AI Act", "tenant_id": "acme"},
+        )
+
+    assert g1.status_code == 200
+    assert g2.status_code == 200
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert registry_calls == 1
+    assert graph_calls == 1
+    assert ingest_calls == 1
+
+
+async def test_lifespan_does_not_create_or_close_injected_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _forbidden_registry(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("create_tool_registry should not be called when tools are injected")
+
+    monkeypatch.setattr(api_app_module, "create_tool_registry", _forbidden_registry)
+    monkeypatch.setattr(graph_builder_module, "create_tool_registry", _forbidden_registry)
+
+    custom_tools = create_stub_tool_registry()
+    caller_sql = SafeSQLTool()
+    custom_tools["sql_query"] = caller_sql
+
+    application = create_app(settings=Settings(), tools=custom_tools)
+    async with application.router.lifespan_context(application):
+        assert application.state.tools is custom_tools
+
+    # Caller-injected tools must remain open after app shutdown.
+    evidence = caller_sql.execute_sql("SELECT COUNT(*) AS cnt FROM regions")
+    assert "4" in evidence.content
+    caller_sql.close()

@@ -33,7 +33,7 @@ from enterprise_research_agent.services.citations import (
 )
 from enterprise_research_agent.services.evidence import fuse_evidence
 from enterprise_research_agent.tools.protocol import ResearchTool
-from enterprise_research_agent.tools.registry import create_tool_registry
+from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
 
 
 class ResearchRunResult(BaseModel):
@@ -296,15 +296,29 @@ async def run_research(
     settings: Settings | None = None,
     tenant_id: str | None = None,
     budget_guard: BudgetGuard | None = None,
+    graph: CompiledStateGraph[ResearchState, None, Any, Any] | None = None,
 ) -> ResearchRunResult:
     """Execute an end-to-end multi-source research run and return a typed auditable result."""
     active_settings = settings or get_settings()
     active_llm = llm or create_llm_client(active_settings)
-    active_tools = tools if tools is not None else create_tool_registry(active_settings)
     active_guard = budget_guard or BudgetGuard(
         max_steps=active_settings.max_agent_steps,
         max_tokens=active_settings.max_tokens_budget,
     )
+
+    owns_tools = graph is None and tools is None
+    active_tools: Mapping[ToolName, ResearchTool] | None = tools
+    if graph is not None:
+        compiled_graph = graph
+    else:
+        if active_tools is None:
+            active_tools = create_tool_registry(active_settings)
+        compiled_graph = build_research_graph(
+            llm=active_llm,
+            tools=active_tools,
+            max_tools_per_query=active_settings.max_tools_per_query,
+            budget_guard=active_guard,
+        )
 
     run_id = uuid.uuid4().hex[:12]
     started = time.perf_counter()
@@ -319,13 +333,6 @@ async def run_research(
             "max_steps": active_guard.max_steps,
             "max_tokens": active_guard.max_tokens,
         },
-    )
-
-    graph = build_research_graph(
-        llm=active_llm,
-        tools=active_tools,
-        max_tools_per_query=active_settings.max_tools_per_query,
-        budget_guard=active_guard,
     )
 
     initial_state: ResearchState = {
@@ -344,7 +351,7 @@ async def run_research(
     }
 
     try:
-        final_state = await graph.ainvoke(initial_state)
+        final_state = await compiled_graph.ainvoke(initial_state)
     except BudgetExceededError as exc:
         emit_audit_event(
             run_id=run_id,
@@ -356,6 +363,9 @@ async def run_research(
             details={"reason": str(exc)},
         )
         raise
+    finally:
+        if owns_tools and active_tools is not None:
+            close_tool_registry(active_tools)
 
     plan = final_state["plan"]
     report = final_state["report"]

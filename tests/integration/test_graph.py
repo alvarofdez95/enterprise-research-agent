@@ -2,9 +2,13 @@
 
 import asyncio
 import time
+from typing import Any
+
+import pytest
 
 from enterprise_research_agent.config import Settings
-from enterprise_research_agent.graph import run_research
+from enterprise_research_agent.graph import build_research_graph, run_research
+from enterprise_research_agent.graph import builder as graph_builder_module
 from enterprise_research_agent.llm import MockLLM
 from enterprise_research_agent.schemas import (
     Citation,
@@ -208,3 +212,34 @@ async def test_graph_runs_all_four_real_backends_in_parallel() -> None:
     assert "ACME Industrial" in joined_content
     assert "Beta Robotics GmbH" not in joined_content
     assert "Project Horizon" not in joined_content
+
+
+async def test_run_research_reuses_precompiled_graph_without_rebuilding_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = MockLLM()
+    tools = create_stub_tool_registry()
+    compiled = build_research_graph(llm=llm, tools=tools)
+
+    def _fail(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Should reuse the precompiled graph and tools.")
+
+    monkeypatch.setattr(graph_builder_module, "create_tool_registry", _fail)
+    monkeypatch.setattr(graph_builder_module, "build_research_graph", _fail)
+
+    first = await run_research(
+        "Compara ventas con documentos internos",
+        llm=llm,
+        tools=tools,
+        graph=compiled,
+    )
+    second = await run_research(
+        "Tendencias del mercado europeo",
+        llm=llm,
+        tools=tools,
+        graph=compiled,
+    )
+
+    assert first.citation_validation.is_valid is True
+    assert second.citation_validation.is_valid is True
+    assert first.run_id != second.run_id

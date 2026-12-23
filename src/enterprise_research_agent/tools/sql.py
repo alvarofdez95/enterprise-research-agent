@@ -100,12 +100,18 @@ class SafeSQLTool:
         guard: SQLGuard | None = None,
         db_path: Path | None = None,
     ) -> None:
+        self._owns_connection = connection is None
         self._connection = connection or create_seeded_sqlite_connection(db_path=db_path)
         self.guard = guard or SQLGuard(
             allowed_tables=frozenset({"regions", "sales", "customers"}),
             max_rows=50,
             dialect="sqlite",
         )
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection if it was created by this tool."""
+        if self._owns_connection:
+            self._connection.close()
 
     def _plan_sql(self, query: str, *, tenant_id: str | None = None) -> tuple[str, str]:
         """Map natural-language business queries onto clean guarded SQL queries."""
