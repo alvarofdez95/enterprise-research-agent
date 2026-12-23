@@ -9,6 +9,7 @@ from enterprise_research_agent.tools.mcp import (
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.rag import RAGResearchTool
 from enterprise_research_agent.tools.registry import (
+    close_tool_registry,
     create_rag_tool,
     create_tool_registry,
     create_web_search_tool,
@@ -37,6 +38,7 @@ __all__ = [
     "TavilyWebSearchBackend",
     "WebSearchBackend",
     "WebSearchTool",
+    "close_tool_registry",
     "create_rag_tool",
     "create_seeded_sqlite_connection",
     "create_stub_tool_registry",

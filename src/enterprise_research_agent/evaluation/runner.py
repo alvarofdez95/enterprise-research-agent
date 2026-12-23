@@ -8,9 +8,12 @@ from pathlib import Path
 
 from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.evaluation.models import EvalCase, EvalCaseResult, EvalSummary
-from enterprise_research_agent.graph.builder import run_research
+from enterprise_research_agent.graph.builder import build_research_graph, run_research
+from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
 from enterprise_research_agent.schemas.research import ToolName
+from enterprise_research_agent.security.budget_guard import BudgetGuard
+from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
 
 
 def default_dataset_path() -> Path:
@@ -50,50 +53,7 @@ async def evaluate_dataset(
     llm: LLMClient | None = None,
 ) -> EvalSummary:
     """Run all EvalCases through the real LangGraph pipeline and aggregate metrics."""
-    active_settings = settings or get_settings()
-    results: list[EvalCaseResult] = []
-
-    for case in cases:
-        run_res = await run_research(
-            case.query,
-            llm=llm,
-            settings=active_settings,
-            tenant_id=case.tenant_id,
-        )
-        actual_tools = run_res.plan.tools
-        routing_exact = set(actual_tools) == set(case.expected_tools)
-        routing_f1 = _compute_routing_f1(case.expected_tools, actual_tools)
-
-        evidence_blob = "\n".join(
-            f"{ev.title}\n{ev.content}\n{ev.url or ''}\n{ev.origin_id}" for ev in run_res.evidence
-        ).lower()
-
-        facts_ok = all(needle.lower() in evidence_blob for needle in case.expected_substrings)
-        isolation_ok = all(
-            forbidden.lower() not in evidence_blob for forbidden in case.forbidden_substrings
-        )
-
-        results.append(
-            EvalCaseResult(
-                case_id=case.case_id,
-                query=case.query,
-                tenant_id=case.tenant_id,
-                expected_tools=list(case.expected_tools),
-                actual_tools=list(actual_tools),
-                routing_exact_match=routing_exact,
-                routing_f1=routing_f1,
-                citations_valid=run_res.citation_validation.is_valid,
-                tool_success=len(run_res.errors) == 0,
-                expected_facts_found=facts_ok,
-                tenant_isolation_passed=isolation_ok,
-                total_tokens=run_res.total_tokens,
-                duration_ms=run_res.total_duration_ms,
-                errors=list(run_res.errors),
-            )
-        )
-
-    total = len(results)
-    if total == 0:
+    if not cases:
         return EvalSummary(
             total_cases=0,
             routing_exact_match_rate=0.0,
@@ -106,6 +66,69 @@ async def evaluate_dataset(
             avg_tokens_per_query=0.0,
             cases=[],
         )
+
+    active_settings = settings or get_settings()
+    active_llm = llm or create_llm_client(active_settings)
+    active_tools = create_tool_registry(active_settings)
+    active_guard = BudgetGuard(
+        max_steps=active_settings.max_agent_steps,
+        max_tokens=active_settings.max_tokens_budget,
+    )
+    compiled_graph = build_research_graph(
+        llm=active_llm,
+        tools=active_tools,
+        max_tools_per_query=active_settings.max_tools_per_query,
+        budget_guard=active_guard,
+    )
+    results: list[EvalCaseResult] = []
+
+    try:
+        for case in cases:
+            run_res = await run_research(
+                case.query,
+                llm=active_llm,
+                tools=active_tools,
+                settings=active_settings,
+                tenant_id=case.tenant_id,
+                budget_guard=active_guard,
+                graph=compiled_graph,
+            )
+            actual_tools = run_res.plan.tools
+            routing_exact = set(actual_tools) == set(case.expected_tools)
+            routing_f1 = _compute_routing_f1(case.expected_tools, actual_tools)
+
+            evidence_blob = "\n".join(
+                f"{ev.title}\n{ev.content}\n{ev.url or ''}\n{ev.origin_id}"
+                for ev in run_res.evidence
+            ).lower()
+
+            facts_ok = all(needle.lower() in evidence_blob for needle in case.expected_substrings)
+            isolation_ok = all(
+                forbidden.lower() not in evidence_blob for forbidden in case.forbidden_substrings
+            )
+
+            results.append(
+                EvalCaseResult(
+                    case_id=case.case_id,
+                    query=case.query,
+                    tenant_id=case.tenant_id,
+                    expected_tools=list(case.expected_tools),
+                    actual_tools=list(actual_tools),
+                    routing_exact_match=routing_exact,
+                    routing_f1=routing_f1,
+                    citations_valid=run_res.citation_validation.is_valid,
+                    tool_success=len(run_res.errors) == 0,
+                    expected_facts_found=facts_ok,
+                    tenant_isolation_passed=isolation_ok,
+                    total_tokens=run_res.total_tokens,
+                    duration_ms=run_res.total_duration_ms,
+                    errors=list(run_res.errors),
+                )
+            )
+    finally:
+        close_tool_registry(active_tools)
+
+    total = len(results)
 
     return EvalSummary(
         total_cases=total,
