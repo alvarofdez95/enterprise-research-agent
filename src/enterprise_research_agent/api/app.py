@@ -21,9 +21,11 @@ from enterprise_research_agent.graph.builder import build_research_graph, run_re
 from enterprise_research_agent.graph.state import ResearchState
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
+from enterprise_research_agent.observability.audit import emit_audit_event
 from enterprise_research_agent.schemas.research import ToolName
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.tools.protocol import ResearchTool
+from enterprise_research_agent.tools.rag import RAGResearchTool
 from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
 
 
@@ -105,9 +107,46 @@ def create_app(
             application.state.graph = compiled_graph
             return runtime
 
+    async def _check_pgvector_populated(runtime: _AppRuntime) -> None:
+        if runtime.settings.retriever_backend != "pgvector":
+            return
+        rag_tool = runtime.tools.get("rag")
+        if not isinstance(rag_tool, RAGResearchTool):
+            return
+        try:
+            chunk_count = await rag_tool.retriever.count_chunks()
+        except Exception as exc:
+            emit_audit_event(
+                run_id="startup",
+                event_type="rag_store_empty",
+                node="api_startup",
+                status="warning",
+                details={
+                    "retriever_backend": "pgvector",
+                    "chunk_count": 0,
+                    "error": str(exc),
+                    "hint": "Run 'enterprise-research-ingest --documents-dir data/documents'.",
+                },
+            )
+            return
+
+        if chunk_count == 0:
+            emit_audit_event(
+                run_id="startup",
+                event_type="rag_store_empty",
+                node="api_startup",
+                status="warning",
+                details={
+                    "retriever_backend": "pgvector",
+                    "chunk_count": 0,
+                    "hint": "Run 'enterprise-research-ingest --documents-dir data/documents'.",
+                },
+            )
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         runtime = await _ensure_runtime(application)
+        await _check_pgvector_populated(runtime)
         try:
             yield
         finally:

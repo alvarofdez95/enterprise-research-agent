@@ -19,6 +19,8 @@ AuditEventType = Literal[
     "citations_validated",
     "budget_exceeded",
     "run_completed",
+    "rag_ingested",
+    "rag_store_empty",
 ]
 
 AuditStatus = Literal["ok", "warning", "error"]

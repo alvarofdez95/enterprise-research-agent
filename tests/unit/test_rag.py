@@ -1,12 +1,15 @@
 """Unit tests for RAG ingestion, hybrid retrieval, multi-tenant isolation, and GDPR erasure."""
 
 import builtins
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
+from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.llm.errors import (
     LLMConfigurationError,
     LLMProviderDependencyError,
@@ -23,6 +26,8 @@ from enterprise_research_agent.rag import (
     load_documents_from_dir,
     parse_markdown_document,
 )
+from enterprise_research_agent.rag.__main__ import main as ingest_main
+from enterprise_research_agent.rag.__main__ import run_ingestion
 from enterprise_research_agent.tools import RAGResearchTool
 
 SAMPLE_DOCS_DIR = Path(__file__).resolve().parents[2] / "data" / "documents"
@@ -252,3 +257,122 @@ async def test_pgvector_store_executes_tenant_sql_and_reindex_erasure() -> None:
     assert receipt.verified_absent is True
     assert any("REINDEX INDEX idx_document_chunks_hnsw" in sql for sql, _ in executed)
     assert conn.commits == 3
+
+    assert await store.count_chunks() == 0
+    cleared = await store.clear()
+    assert cleared == 1
+    assert any("DELETE FROM document_chunks RETURNING chunk_id" in sql for sql, _ in executed)
+    assert conn.commits == 4
+
+
+async def test_rag_retriever_count_and_reset_in_memory_and_pgvector_ingestion() -> None:
+    retriever = RAGRetriever()
+    assert await retriever.count_chunks() == 0
+
+    first_count = await retriever.ingest_directory(SAMPLE_DOCS_DIR)
+    assert first_count >= 4
+    assert await retriever.count_chunks() == first_count
+
+    reindexed = await retriever.ingest_directory(SAMPLE_DOCS_DIR, reset=True)
+    assert reindexed == first_count
+    assert await retriever.count_chunks() == first_count
+
+    # Verify standalone run_ingestion works end-to-end against PgVectorStore with --reset.
+    executed_sql: list[str] = []
+
+    class _FakePgCursor:
+        def __init__(self) -> None:
+            self._last = ""
+
+        def __enter__(self) -> "_FakePgCursor":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            del params
+            self._last = sql
+            executed_sql.append(sql.strip())
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            if "DELETE FROM document_chunks RETURNING chunk_id" in self._last:
+                return [("old#chunk-0",), ("old#chunk-1",)]
+            return []
+
+        def fetchone(self) -> tuple[int]:
+            return (first_count,)
+
+    class _FakePgConn:
+        def __init__(self) -> None:
+            self.commits = 0
+
+        def cursor(self) -> _FakePgCursor:
+            return _FakePgCursor()
+
+        def commit(self) -> None:
+            self.commits += 1
+
+    pg_conn = _FakePgConn()
+    pg_store = PgVectorStore(dimensions=256, connection=pg_conn)
+    pg_retriever = RAGRetriever(store=pg_store)
+    pg_settings = Settings(
+        retriever_backend="pgvector",
+        database_url=SecretStr("postgresql://user:pass@localhost:5432/db"),
+    )
+
+    summary = await run_ingestion(
+        SAMPLE_DOCS_DIR,
+        reset=True,
+        settings=pg_settings,
+        retriever=pg_retriever,
+    )
+    assert summary.backend == "pgvector"
+    assert summary.reset is True
+    assert summary.cleared_chunks == 2
+    assert summary.documents_loaded == 4
+    assert summary.chunks_indexed == first_count
+    assert summary.total_chunks == first_count
+    assert any("CREATE TABLE IF NOT EXISTS document_chunks" in sql for sql in executed_sql)
+    assert any("DELETE FROM document_chunks RETURNING chunk_id" in sql for sql in executed_sql)
+    assert any("INSERT INTO document_chunks" in sql for sql in executed_sql)
+    assert pg_conn.commits == 3
+
+
+def test_ingest_cli_outputs_json_text_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in ("RETRIEVER_BACKEND", "DATABASE_URL", "LLM_PROVIDER", "WEB_SEARCH_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    get_settings.cache_clear()
+
+    json_exit = ingest_main(["--documents-dir", str(SAMPLE_DOCS_DIR), "--json"])
+    json_out = capsys.readouterr().out
+    assert json_exit == 0
+    payload = json.loads(json_out)
+    assert payload["backend"] == "memory"
+    assert payload["documents_loaded"] == 4
+    assert payload["chunks_indexed"] >= 4
+    assert payload["total_chunks"] == payload["chunks_indexed"]
+
+    text_exit = ingest_main(["--documents-dir", str(SAMPLE_DOCS_DIR), "--reset"])
+    text_out = capsys.readouterr().out
+    assert text_exit == 0
+    assert "Indexed" in text_out
+    assert "memory" in text_out
+
+    missing_exit = ingest_main(["--documents-dir", str(tmp_path / "does-not-exist")])
+    missing_out = capsys.readouterr().out
+    assert missing_exit == 1
+    assert "Ingestion failed" in missing_out
+
+    monkeypatch.setenv("RETRIEVER_BACKEND", "pgvector")
+    get_settings.cache_clear()
+    bad_cfg_exit = ingest_main(["--documents-dir", str(SAMPLE_DOCS_DIR)])
+    bad_cfg_out = capsys.readouterr().out
+    assert bad_cfg_exit == 1
+    assert "DATABASE_URL" in bad_cfg_out
+    get_settings.cache_clear()
