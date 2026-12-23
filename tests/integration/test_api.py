@@ -1,18 +1,27 @@
 """Integration tests for the FastAPI HTTP interface (/health, /graph, /research)."""
 
 import importlib
+import json
+import logging
 import sqlite3
 from typing import Any
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from enterprise_research_agent.api import create_app
 from enterprise_research_agent.config import Settings
 from enterprise_research_agent.graph import builder as graph_builder_module
+from enterprise_research_agent.observability import AUDIT_LOGGER_NAME
 from enterprise_research_agent.rag.retriever import RAGRetriever
+from enterprise_research_agent.rag.store import InMemoryHybridStore
 from enterprise_research_agent.security import BudgetGuard
-from enterprise_research_agent.tools import SafeSQLTool, create_stub_tool_registry
+from enterprise_research_agent.tools import (
+    RAGResearchTool,
+    SafeSQLTool,
+    create_stub_tool_registry,
+)
 
 api_app_module = importlib.import_module("enterprise_research_agent.api.app")
 
@@ -242,3 +251,78 @@ async def test_lifespan_does_not_create_or_close_injected_tools(
     evidence = caller_sql.execute_sql("SELECT COUNT(*) AS cnt FROM regions")
     assert "4" in evidence.content
     caller_sql.close()
+
+
+async def test_pgvector_startup_emits_structured_warning_when_store_is_empty(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audit_logger = logging.getLogger(AUDIT_LOGGER_NAME)
+    audit_logger.propagate = True
+
+    empty_rag = RAGResearchTool(retriever=RAGRetriever(store=InMemoryHybridStore()))
+    tools = create_stub_tool_registry()
+    tools["rag"] = empty_rag
+
+    pg_settings = Settings(
+        retriever_backend="pgvector",
+        database_url=SecretStr("postgresql://user:supersecret@localhost:5432/researchdb"),
+    )
+    application = create_app(settings=pg_settings, tools=tools)
+
+    with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
+        async with application.router.lifespan_context(application):
+            pass
+
+    warning_events = [json.loads(rec.message) for rec in caplog.records]
+    assert any(
+        ev["event_type"] == "rag_store_empty"
+        and ev["status"] == "warning"
+        and ev["details"]["retriever_backend"] == "pgvector"
+        and ev["details"]["chunk_count"] == 0
+        for ev in warning_events
+    )
+
+
+async def test_pgvector_startup_skips_warning_when_chunks_exist_and_redacts_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audit_logger = logging.getLogger(AUDIT_LOGGER_NAME)
+    audit_logger.propagate = True
+
+    class _PopulatedStore(InMemoryHybridStore):
+        async def count_chunks(self) -> int:
+            return 12
+
+    class _BrokenStore(InMemoryHybridStore):
+        async def count_chunks(self) -> int:
+            raise RuntimeError(
+                "relation document_chunks does not exist on postgresql://admin:secretpw@db:5432/app"
+            )
+
+    pg_settings = Settings(
+        retriever_backend="pgvector",
+        database_url=SecretStr("postgresql://admin:secretpw@db:5432/app"),
+    )
+
+    populated_tools = create_stub_tool_registry()
+    populated_tools["rag"] = RAGResearchTool(retriever=RAGRetriever(store=_PopulatedStore()))
+    populated_app = create_app(settings=pg_settings, tools=populated_tools)
+
+    with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
+        async with populated_app.router.lifespan_context(populated_app):
+            pass
+    assert not caplog.records
+
+    broken_tools = create_stub_tool_registry()
+    broken_tools["rag"] = RAGResearchTool(retriever=RAGRetriever(store=_BrokenStore()))
+    broken_app = create_app(settings=pg_settings, tools=broken_tools)
+
+    with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
+        async with broken_app.router.lifespan_context(broken_app):
+            pass
+
+    assert caplog.records
+    logged = json.loads(caplog.records[-1].message)
+    assert logged["event_type"] == "rag_store_empty"
+    assert logged["status"] == "warning"
+    assert "secretpw" not in json.dumps(logged)

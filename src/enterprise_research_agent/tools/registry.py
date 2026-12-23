@@ -21,7 +21,8 @@ from enterprise_research_agent.tools.web_search import (
 )
 
 
-def _default_documents_dir() -> Path | None:
+def default_documents_dir() -> Path | None:
+    """Locate the default data/documents directory from CWD or repository root."""
     cwd_candidate = Path.cwd() / "data" / "documents"
     if cwd_candidate.is_dir():
         return cwd_candidate
@@ -29,6 +30,10 @@ def _default_documents_dir() -> Path | None:
     if repo_candidate.is_dir():
         return repo_candidate
     return None
+
+
+def _default_documents_dir() -> Path | None:
+    return default_documents_dir()
 
 
 def create_web_search_tool(settings: Settings) -> WebSearchTool:
@@ -50,19 +55,13 @@ def create_web_search_tool(settings: Settings) -> WebSearchTool:
     return WebSearchTool(backend=backend, max_results=settings.web_search_results)
 
 
-def create_rag_tool(
-    settings: Settings,
-    *,
-    documents_dir: Path | None = None,
-) -> RAGResearchTool:
-    """Build the configured RAGResearchTool (in-memory hybrid or optional pgvector)."""
+def create_rag_retriever(settings: Settings) -> RAGRetriever:
+    """Build the configured RAGRetriever (in-memory hybrid or PostgreSQL pgvector)."""
     embeddings = HashEmbeddings()
     store: VectorStore
-    resolved_dir: Path | None = None
 
     if settings.retriever_backend == "memory":
         store = InMemoryHybridStore()
-        resolved_dir = documents_dir if documents_dir is not None else _default_documents_dir()
     elif settings.retriever_backend == "pgvector":
         if settings.database_url is None:
             raise ValueError("DATABASE_URL is required for pgvector backend.")
@@ -73,7 +72,20 @@ def create_rag_tool(
     else:
         raise ValueError(f"Unsupported retriever_backend: {settings.retriever_backend!r}")
 
-    retriever = RAGRetriever(embeddings=embeddings, store=store)
+    return RAGRetriever(embeddings=embeddings, store=store)
+
+
+def create_rag_tool(
+    settings: Settings,
+    *,
+    documents_dir: Path | None = None,
+) -> RAGResearchTool:
+    """Build the configured RAGResearchTool (in-memory hybrid or optional pgvector)."""
+    retriever = create_rag_retriever(settings)
+    resolved_dir: Path | None = None
+    if settings.retriever_backend == "memory":
+        resolved_dir = documents_dir if documents_dir is not None else default_documents_dir()
+
     return RAGResearchTool(
         retriever=retriever,
         top_k=settings.rag_top_k,

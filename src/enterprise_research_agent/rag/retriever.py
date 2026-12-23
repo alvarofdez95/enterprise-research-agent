@@ -44,8 +44,24 @@ class RAGRetriever:
         )
         return await self.store.upsert(chunks, vectors)
 
-    async def ingest_directory(self, directory: Path) -> int:
+    def ensure_store_schema(self) -> None:
+        """Initialize the underlying store schema when supported (e.g. PgVectorStore)."""
+        ensure_fn = getattr(self.store, "ensure_schema", None)
+        if callable(ensure_fn):
+            ensure_fn()
+
+    async def count_chunks(self) -> int:
+        """Return total chunks currently indexed in the underlying vector store."""
+        return await self.store.count_chunks()
+
+    async def reset(self) -> int:
+        """Clear all indexed chunks from the underlying vector store."""
+        return await self.store.clear()
+
+    async def ingest_directory(self, directory: Path, *, reset: bool = False) -> int:
         """Load and index all supported documents inside a folder."""
+        if reset:
+            await self.reset()
         docs = load_documents_from_dir(directory)
         return await self.ingest_documents(docs)
 

@@ -2,7 +2,8 @@
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any, Protocol, cast, runtime_checkable
 
 from enterprise_research_agent.rag.embeddings import tokenize
@@ -42,6 +43,14 @@ class VectorStore(Protocol):
         """Physically delete vectors for a data subject, compact index, and verify absence."""
         ...
 
+    async def count_chunks(self) -> int:
+        """Return total indexed chunks currently stored in the backend."""
+        ...
+
+    async def clear(self) -> int:
+        """Delete all stored chunks and vectors, returning the number removed."""
+        ...
+
 
 def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     if len(vec_a) != len(vec_b) or not vec_a:
@@ -77,6 +86,18 @@ class InMemoryHybridStore:
     @property
     def chunk_count(self) -> int:
         return len(self._chunks)
+
+    async def count_chunks(self) -> int:
+        """Return the number of chunks currently indexed in memory."""
+        return len(self._chunks)
+
+    async def clear(self) -> int:
+        """Remove all chunks, vectors, and inverted index entries from memory."""
+        removed = len(self._chunks)
+        self._chunks.clear()
+        self._vectors.clear()
+        self._inverted_index.clear()
+        return removed
 
     async def upsert(
         self,
@@ -245,13 +266,41 @@ class PgVectorStore:
             ) from exc
         return psycopg.connect(self._database_url)
 
+    @contextmanager
+    def _connection_scope(self) -> Iterator[Any]:
+        if self._injected_connection is not None:
+            yield self._injected_connection
+            return
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     def ensure_schema(self) -> None:
         """Create table and HNSW/metadata indexes if missing."""
         ddl = PGVECTOR_DDL_TEMPLATE.format(dimensions=self._dimensions)
-        conn = self._connect()
-        with conn.cursor() as cur:
-            cur.execute(ddl)
-        conn.commit()
+        with self._connection_scope() as conn:
+            with conn.cursor() as cur:
+                cur.execute(ddl)
+            conn.commit()
+
+    async def count_chunks(self) -> int:
+        """Return total number of rows currently indexed in document_chunks."""
+        with self._connection_scope() as conn, conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM document_chunks")
+            row = cur.fetchone()
+            return int(row[0]) if row is not None else 0
+
+    async def clear(self) -> int:
+        """Delete all chunks from document_chunks and rebuild the HNSW index."""
+        with self._connection_scope() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM document_chunks RETURNING chunk_id")
+                deleted_count = len(cur.fetchall())
+                cur.execute("REINDEX INDEX idx_document_chunks_hnsw")
+            conn.commit()
+        return deleted_count
 
     async def upsert(
         self,
@@ -278,25 +327,25 @@ class PgVectorStore:
             metadata = EXCLUDED.metadata,
             embedding = EXCLUDED.embedding
         """
-        conn = self._connect()
-        with conn.cursor() as cur:
-            for chunk, vec in zip(chunks, vectors, strict=True):
-                cur.execute(
-                    sql,
-                    (
-                        chunk.chunk_id,
-                        chunk.doc_id,
-                        chunk.title,
-                        chunk.content,
-                        chunk.chunk_index,
-                        chunk.tenant_id,
-                        chunk.data_subject_id,
-                        chunk.trust_level,
-                        json.dumps(chunk.metadata),
-                        _vector_literal(vec),
-                    ),
-                )
-        conn.commit()
+        with self._connection_scope() as conn:
+            with conn.cursor() as cur:
+                for chunk, vec in zip(chunks, vectors, strict=True):
+                    cur.execute(
+                        sql,
+                        (
+                            chunk.chunk_id,
+                            chunk.doc_id,
+                            chunk.title,
+                            chunk.content,
+                            chunk.chunk_index,
+                            chunk.tenant_id,
+                            chunk.data_subject_id,
+                            chunk.trust_level,
+                            json.dumps(chunk.metadata),
+                            _vector_literal(vec),
+                        ),
+                    )
+            conn.commit()
         return len(chunks)
 
     async def search(
@@ -332,8 +381,7 @@ class PgVectorStore:
             """
             params = (vec_lit, tenant_id, vec_lit, top_k)
 
-        conn = self._connect()
-        with conn.cursor() as cur:
+        with self._connection_scope() as conn, conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
 
@@ -364,38 +412,38 @@ class PgVectorStore:
         tenant_id: str | None = None,
     ) -> ErasureRecord:
         """Delete matching rows, REINDEX HNSW to purge ghost vectors, and verify 0 remaining."""
-        conn = self._connect()
-        with conn.cursor() as cur:
-            if tenant_id is None:
-                cur.execute(
-                    "DELETE FROM document_chunks WHERE data_subject_id = %s RETURNING chunk_id",
-                    (data_subject_id,),
-                )
-            else:
-                cur.execute(
-                    "DELETE FROM document_chunks "
-                    "WHERE data_subject_id = %s AND tenant_id = %s RETURNING chunk_id",
-                    (data_subject_id, tenant_id),
-                )
-            deleted_ids = [str(row[0]) for row in cur.fetchall()]
+        with self._connection_scope() as conn:
+            with conn.cursor() as cur:
+                if tenant_id is None:
+                    cur.execute(
+                        "DELETE FROM document_chunks WHERE data_subject_id = %s RETURNING chunk_id",
+                        (data_subject_id,),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM document_chunks "
+                        "WHERE data_subject_id = %s AND tenant_id = %s RETURNING chunk_id",
+                        (data_subject_id, tenant_id),
+                    )
+                deleted_ids = [str(row[0]) for row in cur.fetchall()]
 
-            # Reindex HNSW structure to avoid ghost-vector reconstruction from navigation graphs.
-            cur.execute("REINDEX INDEX idx_document_chunks_hnsw")
+                # Reindex HNSW structure to avoid ghost-vector reconstruction from graphs.
+                cur.execute("REINDEX INDEX idx_document_chunks_hnsw")
 
-            if tenant_id is None:
-                cur.execute(
-                    "SELECT COUNT(*) FROM document_chunks WHERE data_subject_id = %s",
-                    (data_subject_id,),
-                )
-            else:
-                cur.execute(
-                    "SELECT COUNT(*) FROM document_chunks "
-                    "WHERE data_subject_id = %s AND tenant_id = %s",
-                    (data_subject_id, tenant_id),
-                )
-            remaining = int(cur.fetchone()[0])
+                if tenant_id is None:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM document_chunks WHERE data_subject_id = %s",
+                        (data_subject_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM document_chunks "
+                        "WHERE data_subject_id = %s AND tenant_id = %s",
+                        (data_subject_id, tenant_id),
+                    )
+                remaining = int(cur.fetchone()[0])
 
-        conn.commit()
+            conn.commit()
         return ErasureRecord(
             data_subject_id=data_subject_id,
             tenant_id=tenant_id,
