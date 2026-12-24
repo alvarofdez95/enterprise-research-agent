@@ -313,7 +313,7 @@ async def run_research(
         compiled_graph = graph
     else:
         if active_tools is None:
-            active_tools = create_tool_registry(active_settings)
+            active_tools = create_tool_registry(active_settings, llm=active_llm)
         compiled_graph = build_research_graph(
             llm=active_llm,
             tools=active_tools,

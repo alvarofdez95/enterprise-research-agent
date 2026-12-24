@@ -248,7 +248,11 @@ def create_app(
             active_settings = settings or get_settings()
             active_llm = llm or create_llm_client(active_settings)
             owns_tools = tools is None
-            active_tools = tools if tools is not None else create_tool_registry(active_settings)
+            active_tools = (
+                tools
+                if tools is not None
+                else create_tool_registry(active_settings, llm=active_llm)
+            )
             active_guard = budget_guard or BudgetGuard(
                 max_steps=active_settings.max_agent_steps,
                 max_tokens=active_settings.max_tokens_budget,

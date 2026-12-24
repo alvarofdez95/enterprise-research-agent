@@ -7,7 +7,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from enterprise_research_agent.llm.protocol import LLMClient
+from enterprise_research_agent.observability.audit import emit_audit_event
+from enterprise_research_agent.prompts.research import build_nl_to_sql_messages
 from enterprise_research_agent.schemas.research import Evidence, ToolName
+from enterprise_research_agent.schemas.sql import GeneratedSQL
 from enterprise_research_agent.security.sql_guard import SQLGuard, SQLPolicyViolation
 
 _YEAR_TOKEN_RE = re.compile(r"\b20\d{2}\b")
@@ -112,6 +116,8 @@ class SafeSQLTool:
         connection: sqlite3.Connection | None = None,
         guard: SQLGuard | None = None,
         db_path: Path | None = None,
+        llm: LLMClient | None = None,
+        schema_description: str | None = None,
     ) -> None:
         self._owns_connection = connection is None
         self._connection = connection or create_seeded_sqlite_connection(db_path=db_path)
@@ -121,6 +127,23 @@ class SafeSQLTool:
             max_rows=50,
             dialect="sqlite",
         )
+        self._llm = llm
+        self._schema_description = schema_description or self._introspect_allowed_schema()
+
+    def _introspect_allowed_schema(self) -> str:
+        """Read CREATE TABLE DDL strictly for allow-listed tables to guide NL-to-SQL prompts."""
+        allowed = sorted(self.guard.allowed_tables)
+        if not allowed:
+            return ""
+        placeholders = ", ".join("?" for _ in allowed)
+        cursor = self._connection.execute(
+            f"SELECT sql FROM sqlite_master "
+            f"WHERE type = 'table' AND LOWER(name) IN ({placeholders}) "
+            f"ORDER BY name",
+            tuple(allowed),
+        )
+        ddl_rows = [str(row[0]).strip() for row in cursor.fetchall() if row[0]]
+        return ";\n\n".join(ddl_rows) + (";" if ddl_rows else "")
 
     def close(self) -> None:
         """Close the underlying SQLite connection if it was created by this tool."""
@@ -208,9 +231,27 @@ class SafeSQLTool:
         params: Mapping[str, Any] | Sequence[Any] | None = None,
         title: str = "SQL Query Result",
         tenant_id: str | None = None,
+        extra_metadata: Mapping[str, Any] | None = None,
+        sql_source: str = "direct",
     ) -> Evidence:
         """Validate SQL via SQLGuard and execute with bound parameters in read-only mode."""
-        validated_sql = self.guard.validate(sql)
+        try:
+            validated_sql = self.guard.validate(sql)
+        except SQLPolicyViolation as exc:
+            emit_audit_event(
+                run_id="sql_guard",
+                event_type="sql_policy_violation",
+                node="sql_guard",
+                tenant_id=tenant_id,
+                status="warning",
+                details={
+                    "reason": str(exc),
+                    "source": sql_source,
+                    "dialect": self.guard.dialect,
+                },
+            )
+            raise
+
         tenant_param = f":{self.guard.tenant_param_name}"
 
         if params is None or isinstance(params, Mapping):
@@ -230,6 +271,11 @@ class SafeSQLTool:
 
         query_hash = hashlib.sha256(validated_sql.encode("utf-8")).hexdigest()[:10]
         table_text = _format_rows(columns, rows)
+        metadata: dict[str, Any] = {
+            "row_count": len(rows),
+            "dialect": self.guard.dialect,
+            **(dict(extra_metadata) if extra_metadata else {}),
+        }
         return Evidence(
             evidence_id="E1",
             source_type="sql_query",
@@ -238,9 +284,48 @@ class SafeSQLTool:
             origin_id=f"sql:{query_hash}",
             trust_level="verified_internal",
             tenant_id=tenant_id,
-            metadata={"row_count": len(rows), "dialect": self.guard.dialect},
+            metadata=metadata,
         )
 
+    async def _generate_sql_with_llm(self, query: str) -> GeneratedSQL:
+        if self._llm is None:
+            raise RuntimeError("LLM client is not configured for NL-to-SQL generation.")
+        messages = build_nl_to_sql_messages(
+            query,
+            schema_ddl=self._schema_description,
+            allowed_tables=sorted(self.guard.allowed_tables),
+            tenant_scoped_tables=sorted(self.guard.tenant_scoped_tables),
+            dialect=self.guard.dialect,
+        )
+        result = await self._llm.generate_structured(messages, GeneratedSQL)
+        return result.parsed
+
     async def run(self, query: str, *, tenant_id: str | None = None) -> list[Evidence]:
+        if self._llm is not None and self._llm.provider != "mock":
+            generated = await self._generate_sql_with_llm(query)
+            title = generated.title or "LLM-Generated SQL Analysis"
+            return [
+                self.execute_sql(
+                    generated.sql,
+                    title=title,
+                    tenant_id=tenant_id,
+                    sql_source=f"llm:{self._llm.provider}",
+                    extra_metadata={
+                        "sql_mode": "llm",
+                        "rationale": generated.rationale,
+                        "llm_provider": self._llm.provider,
+                        "llm_model": self._llm.model,
+                    },
+                )
+            ]
+
         title, sql = self._plan_sql(query)
-        return [self.execute_sql(sql, title=title, tenant_id=tenant_id)]
+        return [
+            self.execute_sql(
+                sql,
+                title=title,
+                tenant_id=tenant_id,
+                sql_source="template",
+                extra_metadata={"sql_mode": "template"},
+            )
+        ]

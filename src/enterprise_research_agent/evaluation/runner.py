@@ -69,7 +69,7 @@ async def evaluate_dataset(
 
     active_settings = settings or get_settings()
     active_llm = llm or create_llm_client(active_settings)
-    active_tools = create_tool_registry(active_settings)
+    active_tools = create_tool_registry(active_settings, llm=active_llm)
     active_guard = BudgetGuard(
         max_steps=active_settings.max_agent_steps,
         max_tokens=active_settings.max_tokens_budget,

@@ -25,6 +25,40 @@ SYNTHESIS_SYSTEM_PROMPT = (
     "evidence is incomplete."
 )
 
+NL_TO_SQL_SYSTEM_PROMPT = (
+    "You are a senior analytics engineer translating natural-language business questions into "
+    "safe, read-only SQL queries. Return a single SELECT or WITH...SELECT statement using ONLY "
+    "the explicitly provided allow-listed tables and columns. NEVER generate INSERT, UPDATE, "
+    "DELETE, DROP, ALTER, CREATE, PRAGMA, ATTACH, comments (-- or /* */), multiple statements, "
+    "or cross-schema references. For tenant-scoped tables, filter using the bound named parameter "
+    ":tenant_id rather than hardcoding tenant string literals."
+)
+
+
+def build_nl_to_sql_messages(
+    query: str,
+    *,
+    schema_ddl: str,
+    allowed_tables: Sequence[str],
+    tenant_scoped_tables: Sequence[str] = (),
+    dialect: str = "sqlite",
+) -> list[LLMMessage]:
+    """Build system and user messages for guarded NL-to-SQL structured generation."""
+    tables_csv = ", ".join(sorted(allowed_tables))
+    scoped_csv = ", ".join(sorted(tenant_scoped_tables)) if tenant_scoped_tables else "none"
+    user_prompt = (
+        f"SQL dialect: {dialect}\n"
+        f"Allowed tables: {tables_csv}\n"
+        f"Tenant-scoped tables (use :tenant_id placeholder): {scoped_csv}\n\n"
+        f"Schema:\n{schema_ddl}\n\n"
+        f"Business question:\n{query}\n\n"
+        "Generate a single read-only SQL query and concise rationale."
+    )
+    return [
+        LLMMessage(role="system", content=NL_TO_SQL_SYSTEM_PROMPT),
+        LLMMessage(role="user", content=user_prompt),
+    ]
+
 
 def build_router_messages(query: str) -> list[LLMMessage]:
     """Build system and user messages for structured query routing."""

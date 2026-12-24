@@ -16,11 +16,13 @@ from enterprise_research_agent.schemas.research import (
     SourceTrustLevel,
     ToolName,
 )
+from enterprise_research_agent.schemas.sql import GeneratedSQL
 
 __all__ = [
     "EVIDENCE_ID_PATTERN",
     "Citation",
     "Evidence",
+    "GeneratedSQL",
     "LLMMessage",
     "LLMUsage",
     "MessageRole",
