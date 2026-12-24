@@ -13,7 +13,14 @@ class ResearchRequest(BaseModel):
     """Input payload for POST /research."""
 
     query: str = Field(min_length=1, max_length=2000)
-    tenant_id: str | None = Field(default=None, max_length=128)
+    tenant_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "Optional tenant override allowed only for admin tokens. "
+            "Non-admin tokens derive tenant_id strictly from Bearer credentials."
+        ),
+    )
     include_markdown: bool = True
     include_audit_trail: bool = True
 
