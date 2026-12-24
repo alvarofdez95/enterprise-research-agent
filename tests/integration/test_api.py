@@ -4,13 +4,19 @@ import importlib
 import json
 import logging
 import sqlite3
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
-from enterprise_research_agent.api import create_app, hash_api_key, issue_jwt
+from enterprise_research_agent.api import (
+    TenantRateLimiter,
+    create_app,
+    hash_api_key,
+    issue_jwt,
+)
 from enterprise_research_agent.config import Settings
 from enterprise_research_agent.graph import builder as graph_builder_module
 from enterprise_research_agent.observability import AUDIT_LOGGER_NAME
@@ -448,3 +454,160 @@ async def test_pgvector_startup_skips_warning_when_chunks_exist_and_redacts_erro
     assert logged["event_type"] == "rag_store_empty"
     assert logged["status"] == "warning"
     assert "secretpw" not in json.dumps(logged)
+
+
+async def test_cors_preflight_allows_explicit_origin_and_blocks_unlisted_origins() -> None:
+    app_with_cors = create_app(
+        settings=_auth_settings(cors_allowed_origins=["https://app.example.com"]),
+    )
+    transport = httpx.ASGITransport(app=app_with_cors)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        allowed = await client.options(
+            "/research",
+            headers={
+                "Origin": "https://app.example.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, Content-Type",
+            },
+        )
+        assert allowed.status_code == 200
+        assert allowed.headers.get("access-control-allow-origin") == "https://app.example.com"
+        assert allowed.headers.get("access-control-allow-credentials") == "true"
+
+        denied = await client.options(
+            "/research",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert denied.status_code == 400
+        assert "access-control-allow-origin" not in denied.headers
+
+    # Default app with empty CORS_ALLOWED_ORIGINS blocks cross-origin preflights.
+    closed_app = create_app(settings=_auth_settings())
+    closed_transport = httpx.ASGITransport(app=closed_app)
+    async with httpx.AsyncClient(
+        transport=closed_transport, base_url="http://testserver"
+    ) as client:
+        blocked = await client.options(
+            "/research",
+            headers={
+                "Origin": "https://app.example.com",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert "access-control-allow-origin" not in blocked.headers
+
+
+async def test_per_tenant_rate_limit_returns_429_without_blocking_other_tenants(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audit_logger = logging.getLogger(AUDIT_LOGGER_NAME)
+    audit_logger.propagate = True
+
+    now = [100.0]
+    limiter = TenantRateLimiter(max_requests=2, window_seconds=60, clock=lambda: now[0])
+    application = create_app(settings=_auth_settings(), rate_limiter=limiter)
+    transport = httpx.ASGITransport(app=application)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        r1 = await client.post(
+            "/research",
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "Resumen ventas"},
+        )
+        assert r1.status_code == 200
+        assert r1.headers.get("x-ratelimit-limit") == "2"
+        assert r1.headers.get("x-ratelimit-remaining") == "1"
+
+        r2 = await client.post(
+            "/research",
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "Resumen ventas"},
+        )
+        assert r2.status_code == 200
+        assert r2.headers.get("x-ratelimit-remaining") == "0"
+
+        with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
+            r3 = await client.post(
+                "/research",
+                headers=_bearer(ACME_API_KEY),
+                json={"query": "Resumen ventas"},
+            )
+        assert r3.status_code == 429
+        assert "rate limit exceeded" in r3.json()["detail"].lower()
+        assert int(r3.headers["retry-after"]) >= 1
+        assert any(
+            json.loads(rec.message)["event_type"] == "rate_limit_exceeded" for rec in caplog.records
+        )
+
+        # Separate tenant maintains its own independent rate-limit bucket.
+        beta_res = await client.post(
+            "/research",
+            headers=_bearer(BETA_API_KEY),
+            json={"query": "Resumen ventas"},
+        )
+        assert beta_res.status_code == 200
+        assert beta_res.headers.get("x-ratelimit-remaining") == "1"
+
+        # Once the sliding window expires, ACME can issue requests again.
+        now[0] += 61.0
+        r4 = await client.post(
+            "/research",
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "Resumen ventas"},
+        )
+        assert r4.status_code == 200
+
+
+async def test_request_body_size_cap_returns_413_and_security_headers_are_applied() -> None:
+    application = create_app(
+        settings=_auth_settings(max_request_body_bytes=300),
+    )
+    transport = httpx.ASGITransport(app=application)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        health_res = await client.get("/health")
+        assert health_res.status_code == 200
+        for expected_header, expected_value in (
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            ("cache-control", "no-store"),
+            ("content-security-policy", "default-src 'none'; frame-ancestors 'none'"),
+        ):
+            assert health_res.headers.get(expected_header) == expected_value
+        assert "permissions-policy" in health_res.headers
+
+        # Swagger /docs skips strict default-src 'none' CSP while keeping baseline headers.
+        docs_res = await client.get("/docs")
+        assert docs_res.status_code == 200
+        assert docs_res.headers.get("x-content-type-options") == "nosniff"
+        assert "content-security-policy" not in docs_res.headers
+
+        # Oversized body with Content-Length header -> 413 + security headers.
+        oversized_payload = json.dumps({"query": "x" * 500})
+        too_large = await client.post(
+            "/research",
+            headers={**_bearer(ACME_API_KEY), "Content-Type": "application/json"},
+            content=oversized_payload,
+        )
+        assert too_large.status_code == 413
+        assert "maximum allowed size" in too_large.json()["detail"].lower()
+        assert too_large.headers.get("x-content-type-options") == "nosniff"
+
+        # Oversized streamed body without Content-Length -> also caught and rejected with 413.
+        async def _chunked_body() -> AsyncIterator[bytes]:
+            yield b'{"query": "'
+            yield b"a" * 200
+            yield b"b" * 200
+            yield b'"}'
+
+        streamed_large = await client.post(
+            "/research",
+            headers={**_bearer(ACME_API_KEY), "Content-Type": "application/json"},
+            content=_chunked_body(),
+        )
+        assert streamed_large.status_code == 413
