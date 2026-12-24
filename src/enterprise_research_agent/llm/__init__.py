@@ -6,6 +6,7 @@ from enterprise_research_agent.llm.errors import (
     LLMError,
     LLMProviderDependencyError,
     LLMStructuredOutputError,
+    LLMTimeoutError,
 )
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.mock import MockLLM
@@ -19,6 +20,7 @@ __all__ = [
     "LLMError",
     "LLMProviderDependencyError",
     "LLMStructuredOutputError",
+    "LLMTimeoutError",
     "MockLLM",
     "OpenAICompatibleLLM",
     "create_llm_client",

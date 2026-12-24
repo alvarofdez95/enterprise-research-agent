@@ -1,13 +1,17 @@
 """FastAPI application exposing research execution, health checks, and graph topology."""
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from langgraph.graph.state import CompiledStateGraph
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from enterprise_research_agent import __version__
 from enterprise_research_agent.api.auth import (
@@ -20,8 +24,11 @@ from enterprise_research_agent.api.auth import (
 from enterprise_research_agent.api.middleware import (
     BodySizeLimitMiddleware,
     LazyCORSMiddleware,
+    RequestIDMiddleware,
     SecurityHeadersMiddleware,
     TenantRateLimiter,
+    UnhandledErrorMiddleware,
+    build_error_response,
 )
 from enterprise_research_agent.api.schemas import (
     GraphStructureResponse,
@@ -32,14 +39,35 @@ from enterprise_research_agent.api.schemas import (
 from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.graph.builder import build_research_graph, run_research
 from enterprise_research_agent.graph.state import ResearchState
+from enterprise_research_agent.llm.errors import LLMError, LLMTimeoutError
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
 from enterprise_research_agent.observability.audit import emit_audit_event
 from enterprise_research_agent.schemas.research import ToolName
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
+from enterprise_research_agent.security.mcp_policy import MCPPolicyViolation
+from enterprise_research_agent.security.sql_guard import SQLPolicyViolation
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.rag import RAGResearchTool
 from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
+
+_HTTP_STATUS_CODES: dict[int, str] = {
+    400: "bad_request",
+    401: "authentication_failed",
+    403: "authorization_denied",
+    404: "not_found",
+    405: "method_not_allowed",
+    413: "request_too_large",
+    422: "validation_error",
+    429: "rate_limit_exceeded",
+}
+
+
+def _request_run_id(request: Request) -> str:
+    candidate = getattr(request.state, "request_id", None)
+    if isinstance(candidate, str) and candidate:
+        return candidate
+    return uuid.uuid4().hex[:12]
 
 
 @dataclass(slots=True)
@@ -69,6 +97,130 @@ def _compute_graph_topology(
         edges=edges,
         mermaid=drawable.draw_mermaid(),
     )
+
+
+def _register_exception_handlers(application: FastAPI) -> None:
+    """Attach global handlers producing uniform {error: {code, message, run_id}} payloads."""
+
+    @application.exception_handler(BudgetExceededError)
+    async def handle_budget_exceeded(request: Request, exc: BudgetExceededError) -> Response:
+        return build_error_response(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code="budget_exceeded",
+            message=str(exc),
+            run_id=_request_run_id(request),
+        )
+
+    @application.exception_handler(LLMTimeoutError)
+    @application.exception_handler(TimeoutError)
+    @application.exception_handler(httpx.TimeoutException)
+    async def handle_llm_timeout(request: Request, exc: Exception) -> Response:
+        run_id = _request_run_id(request)
+        emit_audit_event(
+            run_id=run_id,
+            event_type="api_error",
+            node="api_error_handler",
+            status="error",
+            details={
+                "code": "llm_timeout",
+                "exception_type": type(exc).__name__,
+                "error": str(exc),
+            },
+        )
+        return build_error_response(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            code="llm_timeout",
+            message="Upstream LLM provider timed out.",
+            run_id=run_id,
+        )
+
+    @application.exception_handler(LLMError)
+    async def handle_llm_error(request: Request, exc: LLMError) -> Response:
+        run_id = _request_run_id(request)
+        emit_audit_event(
+            run_id=run_id,
+            event_type="api_error",
+            node="api_error_handler",
+            status="error",
+            details={
+                "code": "llm_provider_error",
+                "exception_type": type(exc).__name__,
+                "error": str(exc),
+            },
+        )
+        return build_error_response(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="llm_provider_error",
+            message="Upstream LLM provider error.",
+            run_id=run_id,
+        )
+
+    @application.exception_handler(MCPPolicyViolation)
+    async def handle_mcp_policy_violation(request: Request, exc: MCPPolicyViolation) -> Response:
+        run_id = _request_run_id(request)
+        emit_audit_event(
+            run_id=run_id,
+            event_type="api_error",
+            node="api_error_handler",
+            status="warning",
+            details={"code": "mcp_policy_violation", "error": str(exc)},
+        )
+        return build_error_response(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code="mcp_policy_violation",
+            message=str(exc),
+            run_id=run_id,
+        )
+
+    @application.exception_handler(SQLPolicyViolation)
+    async def handle_sql_policy_violation(request: Request, exc: SQLPolicyViolation) -> Response:
+        run_id = _request_run_id(request)
+        emit_audit_event(
+            run_id=run_id,
+            event_type="api_error",
+            node="api_error_handler",
+            status="warning",
+            details={"code": "sql_policy_violation", "error": str(exc)},
+        )
+        return build_error_response(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            code="sql_policy_violation",
+            message=str(exc),
+            run_id=run_id,
+        )
+
+    @application.exception_handler(RequestValidationError)
+    async def handle_request_validation(request: Request, exc: RequestValidationError) -> Response:
+        parts: list[str] = []
+        for err in exc.errors():
+            loc = ".".join(str(segment) for segment in err.get("loc", ()) if segment != "body")
+            msg = str(err.get("msg", "Invalid value"))
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        summary = "; ".join(parts) if parts else "Request payload validation failed."
+        return build_error_response(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            code="validation_error",
+            message=summary,
+            run_id=_request_run_id(request),
+        )
+
+    @application.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+        detail: Any = exc.detail
+        if isinstance(detail, dict) and "code" in detail and "message" in detail:
+            code = str(detail["code"])
+            message = str(detail["message"])
+        else:
+            code = _HTTP_STATUS_CODES.get(exc.status_code, "http_error")
+            message = str(detail) if detail else "HTTP request failed."
+        headers = dict(exc.headers) if exc.headers else None
+        return build_error_response(
+            status_code=exc.status_code,
+            code=code,
+            message=message,
+            run_id=_request_run_id(request),
+            headers=headers,
+        )
 
 
 def create_app(
@@ -201,15 +353,20 @@ def create_app(
         lifespan=lifespan,
     )
 
+    _register_exception_handlers(application)
+
     def _active_settings() -> Settings:
         cached = getattr(application.state, "settings", None)
         if isinstance(cached, Settings):
             return cached
         return settings or get_settings()
 
-    # Middleware order (last added = outermost): SecurityHeaders -> CORS -> BodySizeLimit -> routes
+    # Middleware order (last added = outermost):
+    # SecurityHeaders -> RequestID -> CORS -> BodySizeLimit -> UnhandledError -> routes
+    application.add_middleware(UnhandledErrorMiddleware)
     application.add_middleware(BodySizeLimitMiddleware, settings_provider=_active_settings)
     application.add_middleware(LazyCORSMiddleware, settings_provider=_active_settings)
+    application.add_middleware(RequestIDMiddleware)
     application.add_middleware(SecurityHeadersMiddleware)
 
     @application.get("/health", response_model=HealthResponse, tags=["system"])
@@ -222,6 +379,7 @@ def create_app(
         )
 
     async def _require_principal(
+        request: Request,
         authorization: Annotated[str | None, Header()] = None,
     ) -> AuthPrincipal:
         runtime = await _ensure_runtime(application)
@@ -229,7 +387,7 @@ def create_app(
             return runtime.auth_service.authenticate_header(authorization)
         except AuthenticationError as exc:
             emit_audit_event(
-                run_id="auth",
+                run_id=_request_run_id(request),
                 event_type="auth_denied",
                 node="api_auth",
                 status="warning",
@@ -248,16 +406,18 @@ def create_app(
 
     @application.post("/research", response_model=ResearchResponse, tags=["research"])
     async def research(
+        request: Request,
         payload: ResearchRequest,
         response: Response,
         principal: Annotated[AuthPrincipal, Depends(_require_principal)],
     ) -> ResearchResponse:
         runtime = await _ensure_runtime(application)
+        run_id = _request_run_id(request)
         try:
             effective_tenant_id = resolve_effective_tenant(principal, payload.tenant_id)
         except AuthorizationError as exc:
             emit_audit_event(
-                run_id="auth",
+                run_id=run_id,
                 event_type="auth_denied",
                 node="api_auth",
                 tenant_id=principal.tenant_id,
@@ -282,7 +442,7 @@ def create_app(
         decision = runtime.rate_limiter.check_and_record(rate_limit_key)
         if not decision.allowed:
             emit_audit_event(
-                run_id="rate_limit",
+                run_id=run_id,
                 event_type="rate_limit_exceeded",
                 node="api_rate_limit",
                 tenant_id=effective_tenant_id,
@@ -304,21 +464,16 @@ def create_app(
         for header_name, header_val in decision.response_headers().items():
             response.headers[header_name] = header_val
 
-        try:
-            result = await run_research(
-                payload.query,
-                llm=runtime.llm,
-                tools=runtime.tools,
-                settings=runtime.settings,
-                tenant_id=effective_tenant_id,
-                budget_guard=runtime.budget_guard,
-                graph=runtime.graph,
-            )
-        except BudgetExceededError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=str(exc),
-            ) from exc
+        result = await run_research(
+            payload.query,
+            llm=runtime.llm,
+            tools=runtime.tools,
+            settings=runtime.settings,
+            tenant_id=effective_tenant_id,
+            budget_guard=runtime.budget_guard,
+            graph=runtime.graph,
+            run_id=run_id,
+        )
 
         return ResearchResponse(
             run_id=result.run_id,

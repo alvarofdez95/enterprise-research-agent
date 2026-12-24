@@ -1,8 +1,10 @@
 """API security middleware: per-tenant rate limiting, CORS, body caps, and security headers."""
 
 import math
+import re
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,8 +13,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from enterprise_research_agent.api.schemas import ErrorDetail, ErrorResponse
 from enterprise_research_agent.config import Settings
+from enterprise_research_agent.observability.audit import emit_audit_event, redact_audit_details
 
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _DOCS_PATHS: frozenset[str] = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
 
 _COMMON_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
@@ -26,6 +31,49 @@ _STRICT_API_CSP: tuple[bytes, bytes] = (
     b"content-security-policy",
     b"default-src 'none'; frame-ancestors 'none'",
 )
+
+
+def sanitize_error_message(message: str, *, fallback: str = "Request failed.") -> str:
+    """Strip tracebacks and redact any secret patterns from client-facing error messages."""
+    first_line = message.split("Traceback (most recent call last)", 1)[0].strip()
+    if not first_line:
+        return fallback
+    sanitized = str(redact_audit_details({"message": first_line})["message"]).strip()
+    return sanitized or fallback
+
+
+def build_error_response(
+    *,
+    status_code: int,
+    code: str,
+    message: str,
+    run_id: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    """Build a uniform JSONResponse matching ErrorResponse ({error: {code, message, run_id}})."""
+    payload = ErrorResponse(
+        error=ErrorDetail(
+            code=code,
+            message=sanitize_error_message(message),
+            run_id=run_id,
+        )
+    )
+    merged_headers = dict(headers or {})
+    merged_headers.setdefault("X-Request-ID", run_id)
+    return JSONResponse(
+        status_code=status_code,
+        content=payload.model_dump(),
+        headers=merged_headers,
+    )
+
+
+def _extract_scope_request_id(scope: Scope) -> str:
+    state = scope.get("state")
+    if isinstance(state, dict):
+        existing = state.get("request_id")
+        if isinstance(existing, str) and existing:
+            return existing
+    return uuid.uuid4().hex[:12]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,11 +225,99 @@ class BodySizeLimitMiddleware:
         send: Send,
         max_bytes: int,
     ) -> None:
-        response = JSONResponse(
+        response = build_error_response(
             status_code=413,
-            content={"detail": f"Request body exceeds maximum allowed size of {max_bytes} bytes."},
+            code="request_too_large",
+            message=f"Request body exceeds maximum allowed size of {max_bytes} bytes.",
+            run_id=_extract_scope_request_id(scope),
         )
         await response(scope, receive, send)
+
+
+class RequestIDMiddleware:
+    """Pure ASGI middleware propagating or generating X-Request-ID on every HTTP request."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = self._resolve_request_id(scope)
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = request_id
+
+        encoded_id = request_id.encode("ascii")
+
+        async def _send_with_request_id(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (name, value)
+                    for name, value in message.get("headers", ())
+                    if name.lower() != b"x-request-id"
+                ]
+                headers.append((b"x-request-id", encoded_id))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_request_id)
+
+    @staticmethod
+    def _resolve_request_id(scope: Scope) -> str:
+        for name, value in scope.get("headers", ()):
+            if name.lower() == b"x-request-id":
+                candidate = bytes(value).decode("latin-1").strip()
+                if _REQUEST_ID_RE.match(candidate):
+                    return candidate
+                break
+        return uuid.uuid4().hex[:12]
+
+
+class UnhandledErrorMiddleware:
+    """Catch-all ASGI middleware converting unhandled errors into safe 500 JSON envelopes."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def _tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _tracking_send)
+        except Exception as exc:
+            run_id = _extract_scope_request_id(scope)
+            emit_audit_event(
+                run_id=run_id,
+                event_type="api_error",
+                node="api_error_handler",
+                status="error",
+                details={
+                    "code": "internal_server_error",
+                    "exception_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+            )
+            if not response_started:
+                response = build_error_response(
+                    status_code=500,
+                    code="internal_server_error",
+                    message="An unexpected internal error occurred.",
+                    run_id=run_id,
+                )
+                await response(scope, receive, send)
 
 
 class LazyCORSMiddleware:

@@ -13,6 +13,8 @@ from enterprise_research_agent.api.auth import (
 )
 from enterprise_research_agent.api.middleware import RateLimitDecision, TenantRateLimiter
 from enterprise_research_agent.api.schemas import (
+    ErrorDetail,
+    ErrorResponse,
     GraphStructureResponse,
     HealthResponse,
     ResearchRequest,
@@ -25,6 +27,8 @@ __all__ = [
     "AuthService",
     "AuthenticationError",
     "AuthorizationError",
+    "ErrorDetail",
+    "ErrorResponse",
     "GraphStructureResponse",
     "HealthResponse",
     "RateLimitDecision",

@@ -23,6 +23,7 @@ AuditEventType = Literal[
     "rag_store_empty",
     "auth_denied",
     "rate_limit_exceeded",
+    "api_error",
 ]
 
 AuditStatus = Literal["ok", "warning", "error"]
