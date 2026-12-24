@@ -4,6 +4,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from enterprise_research_agent.config import Settings, get_settings
+from enterprise_research_agent.llm.factory import create_llm_client
+from enterprise_research_agent.llm.protocol import LLMClient
 from enterprise_research_agent.rag.embeddings import HashEmbeddings
 from enterprise_research_agent.rag.retriever import RAGRetriever
 from enterprise_research_agent.rag.store import InMemoryHybridStore, PgVectorStore, VectorStore
@@ -97,11 +99,17 @@ def create_tool_registry(
     settings: Settings | None = None,
     *,
     documents_dir: Path | None = None,
+    llm: LLMClient | None = None,
 ) -> dict[ToolName, ResearchTool]:
     """Assemble the complete 4-tool registry (Safe SQL, Hybrid RAG, Web Search, and MCP)."""
     active = settings or get_settings()
+    sql_llm = (
+        llm
+        if llm is not None
+        else (create_llm_client(active) if active.llm_provider != "mock" else None)
+    )
     return {
-        "sql_query": SafeSQLTool(),
+        "sql_query": SafeSQLTool(llm=sql_llm),
         "rag": create_rag_tool(active, documents_dir=documents_dir),
         "web_search": create_web_search_tool(active),
         "mcp": MCPResearchTool(),
