@@ -4,12 +4,12 @@ import importlib
 import json
 import logging
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
 from enterprise_research_agent.api import (
     TenantRateLimiter,
@@ -19,10 +19,16 @@ from enterprise_research_agent.api import (
 )
 from enterprise_research_agent.config import Settings
 from enterprise_research_agent.graph import builder as graph_builder_module
+from enterprise_research_agent.llm.errors import LLMStructuredOutputError, LLMTimeoutError
 from enterprise_research_agent.observability import AUDIT_LOGGER_NAME
 from enterprise_research_agent.rag.retriever import RAGRetriever
 from enterprise_research_agent.rag.store import InMemoryHybridStore
-from enterprise_research_agent.security import BudgetGuard
+from enterprise_research_agent.schemas.llm import LLMMessage, StructuredResult, TextResult
+from enterprise_research_agent.security import (
+    BudgetGuard,
+    MCPPolicyViolation,
+    SQLPolicyViolation,
+)
 from enterprise_research_agent.tools import (
     RAGResearchTool,
     SafeSQLTool,
@@ -149,7 +155,10 @@ async def test_research_endpoint_enforces_bearer_auth_jwt_and_blocks_cross_tenan
             },
         )
         assert spoof_res.status_code == 403
-        assert "cross-tenant" in spoof_res.json()["detail"].lower()
+        spoof_err = spoof_res.json()["error"]
+        assert spoof_err["code"] == "authorization_denied"
+        assert "cross-tenant" in spoof_err["message"].lower()
+        assert spoof_err["run_id"] == spoof_res.headers["x-request-id"]
 
         # 4. Signed HS256 JWT derives beta-corp tenant automatically
         beta_jwt = issue_jwt(
@@ -211,6 +220,8 @@ async def test_research_endpoint_returns_429_when_budget_exceeded_and_422_on_bla
             json={"query": "   "},
         )
         assert blank_res.status_code == 422
+        assert blank_res.json()["error"]["code"] == "validation_error"
+        assert blank_res.json()["error"]["run_id"] == blank_res.headers["x-request-id"]
 
         budget_res = await client.post(
             "/research",
@@ -218,7 +229,10 @@ async def test_research_endpoint_returns_429_when_budget_exceeded_and_422_on_bla
             json={"query": "Compara ventas de 2025 con documentos internos"},
         )
         assert budget_res.status_code == 429
-        assert "budget exceeded" in budget_res.json()["detail"].lower()
+        budget_err = budget_res.json()["error"]
+        assert budget_err["code"] == "budget_exceeded"
+        assert "budget exceeded" in budget_err["message"].lower()
+        assert budget_err["run_id"] == budget_res.headers["x-request-id"]
 
 
 async def test_lifespan_builds_tools_and_graph_once_across_requests(
@@ -537,7 +551,10 @@ async def test_per_tenant_rate_limit_returns_429_without_blocking_other_tenants(
                 json={"query": "Resumen ventas"},
             )
         assert r3.status_code == 429
-        assert "rate limit exceeded" in r3.json()["detail"].lower()
+        r3_err = r3.json()["error"]
+        assert r3_err["code"] == "rate_limit_exceeded"
+        assert "rate limit exceeded" in r3_err["message"].lower()
+        assert r3_err["run_id"] == r3.headers["x-request-id"]
         assert int(r3.headers["retry-after"]) >= 1
         assert any(
             json.loads(rec.message)["event_type"] == "rate_limit_exceeded" for rec in caplog.records
@@ -595,7 +612,10 @@ async def test_request_body_size_cap_returns_413_and_security_headers_are_applie
             content=oversized_payload,
         )
         assert too_large.status_code == 413
-        assert "maximum allowed size" in too_large.json()["detail"].lower()
+        too_large_err = too_large.json()["error"]
+        assert too_large_err["code"] == "request_too_large"
+        assert "maximum allowed size" in too_large_err["message"].lower()
+        assert too_large_err["run_id"] == too_large.headers["x-request-id"]
         assert too_large.headers.get("x-content-type-options") == "nosniff"
 
         # Oversized streamed body without Content-Length -> also caught and rejected with 413.
@@ -611,3 +631,142 @@ async def test_request_body_size_cap_returns_413_and_security_headers_are_applie
             content=_chunked_body(),
         )
         assert streamed_large.status_code == 413
+        assert streamed_large.json()["error"]["code"] == "request_too_large"
+
+
+class _RaisingLLM:
+    provider = "fake-upstream"
+    model = "fake-model"
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    async def generate_text(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+    ) -> TextResult:
+        del messages, temperature, max_tokens
+        raise self._exc
+
+    async def generate_structured[TModel: BaseModel](
+        self,
+        messages: Sequence[LLMMessage],
+        schema: type[TModel],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = 1024,
+    ) -> StructuredResult[TModel]:
+        del messages, schema, temperature, max_tokens
+        raise self._exc
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_status", "expected_code"),
+    [
+        (
+            LLMStructuredOutputError("Upstream failed with postgresql://admin:leakedpass@db/x"),
+            502,
+            "llm_provider_error",
+        ),
+        (LLMTimeoutError("Timed out calling upstream with Bearer leaked-tok"), 504, "llm_timeout"),
+        (TimeoutError("socket read timeout"), 504, "llm_timeout"),
+        (
+            MCPPolicyViolation("Shadow MCP tool blocked (Bearer secret-token-val)"),
+            403,
+            "mcp_policy_violation",
+        ),
+        (
+            SQLPolicyViolation("Table 'pg_shadow' is not in the allowed tables list."),
+            422,
+            "sql_policy_violation",
+        ),
+        (
+            RuntimeError("Internal crash postgresql://admin:topsecret@db:5432/prod"),
+            500,
+            "internal_server_error",
+        ),
+    ],
+)
+async def test_global_error_handlers_return_uniform_envelope_without_leaks(
+    exc: Exception,
+    expected_status: int,
+    expected_code: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audit_logger = logging.getLogger(AUDIT_LOGGER_NAME)
+    audit_logger.propagate = True
+
+    application = create_app(
+        settings=_auth_settings(),
+        llm=_RaisingLLM(exc),
+    )
+    transport = httpx.ASGITransport(app=application)
+
+    with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            res = await client.post(
+                "/research",
+                headers={**_bearer(ACME_API_KEY), "X-Request-ID": "req-err-42"},
+                json={"query": "Compara ventas de 2025"},
+            )
+
+    assert res.status_code == expected_status
+    assert res.headers.get("x-request-id") == "req-err-42"
+    assert res.headers.get("x-content-type-options") == "nosniff"
+
+    body = res.json()
+    assert set(body) == {"error"}
+    err = body["error"]
+    assert set(err) == {"code", "message", "run_id"}
+    assert err["code"] == expected_code
+    assert err["run_id"] == "req-err-42"
+
+    serialized = json.dumps(body)
+    for forbidden in ("Traceback", "topsecret", "leakedpass", "leaked-tok", "secret-token-val"):
+        assert forbidden not in serialized
+
+    if expected_status == 500:
+        assert "Internal crash" not in serialized
+
+    assert any(
+        json.loads(rec.message)["event_type"] == "api_error"
+        and json.loads(rec.message)["run_id"] == "req-err-42"
+        and "topsecret" not in rec.message
+        for rec in caplog.records
+    )
+
+
+async def test_request_id_correlates_success_not_found_and_sanitizes_invalid_header() -> None:
+    application = create_app(settings=_auth_settings())
+    transport = httpx.ASGITransport(app=application)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ok_res = await client.post(
+            "/research",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "trace.custom-01"},
+            json={"query": "Resumen ventas"},
+        )
+        assert ok_res.status_code == 200
+        assert ok_res.headers.get("x-request-id") == "trace.custom-01"
+        assert ok_res.json()["run_id"] == "trace.custom-01"
+        assert ok_res.json()["audit_trail"][0]["run_id"] == "trace.custom-01"
+
+        not_found = await client.get("/does-not-exist", headers={"X-Request-ID": "req-404"})
+        assert not_found.status_code == 404
+        assert not_found.headers.get("x-request-id") == "req-404"
+        assert not_found.json()["error"] == {
+            "code": "not_found",
+            "message": "Not Found",
+            "run_id": "req-404",
+        }
+
+        # Malformed X-Request-ID is replaced with a freshly generated safe identifier.
+        bad_id = await client.get("/health", headers={"X-Request-ID": "bad id with spaces!"})
+        assert bad_id.status_code == 200
+        generated = bad_id.headers.get("x-request-id")
+        assert generated is not None
+        assert generated != "bad id with spaces!"
+        assert len(generated) == 12

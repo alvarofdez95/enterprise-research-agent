@@ -15,3 +15,7 @@ class LLMProviderDependencyError(LLMError):
 
 class LLMStructuredOutputError(LLMError):
     """Raised when a model response fails to match the requested Pydantic schema."""
+
+
+class LLMTimeoutError(LLMError):
+    """Raised when an upstream LLM provider call times out."""

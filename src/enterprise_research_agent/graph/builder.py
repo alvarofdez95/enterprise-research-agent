@@ -297,6 +297,7 @@ async def run_research(
     tenant_id: str | None = None,
     budget_guard: BudgetGuard | None = None,
     graph: CompiledStateGraph[ResearchState, None, Any, Any] | None = None,
+    run_id: str | None = None,
 ) -> ResearchRunResult:
     """Execute an end-to-end multi-source research run and return a typed auditable result."""
     active_settings = settings or get_settings()
@@ -320,10 +321,10 @@ async def run_research(
             budget_guard=active_guard,
         )
 
-    run_id = uuid.uuid4().hex[:12]
+    active_run_id = run_id or uuid.uuid4().hex[:12]
     started = time.perf_counter()
     start_event = emit_audit_event(
-        run_id=run_id,
+        run_id=active_run_id,
         event_type="run_started",
         node="orchestrator",
         tenant_id=tenant_id,
@@ -336,7 +337,7 @@ async def run_research(
     )
 
     initial_state: ResearchState = {
-        "run_id": run_id,
+        "run_id": active_run_id,
         "query": query,
         "tenant_id": tenant_id,
         "plan": None,
@@ -354,7 +355,7 @@ async def run_research(
         final_state = await compiled_graph.ainvoke(initial_state)
     except BudgetExceededError as exc:
         emit_audit_event(
-            run_id=run_id,
+            run_id=active_run_id,
             event_type="budget_exceeded",
             node="orchestrator",
             tenant_id=tenant_id,
@@ -375,7 +376,7 @@ async def run_research(
 
     total_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
     end_event = emit_audit_event(
-        run_id=run_id,
+        run_id=active_run_id,
         event_type="run_completed",
         node="orchestrator",
         tenant_id=tenant_id,
@@ -389,7 +390,7 @@ async def run_research(
     )
 
     return ResearchRunResult(
-        run_id=run_id,
+        run_id=active_run_id,
         query=query,
         plan=plan,
         evidence=final_state["fused_evidence"],

@@ -64,3 +64,17 @@ class GraphStructureResponse(BaseModel):
     nodes: list[str]
     edges: list[tuple[str, str]]
     mermaid: str
+
+
+class ErrorDetail(BaseModel):
+    """Structured error body returned uniformly across all HTTP error responses."""
+
+    code: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    run_id: str = Field(min_length=1)
+
+
+class ErrorResponse(BaseModel):
+    """Top-level HTTP error envelope: {"error": {"code", "message", "run_id"}}."""
+
+    error: ErrorDetail
