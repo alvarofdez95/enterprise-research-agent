@@ -59,6 +59,69 @@ def test_sql_guard_blocks_injection_and_policy_violations(
         guard.validate(bad_sql)
 
 
+def test_sql_guard_injects_parameterized_tenant_predicate_across_select_cte_and_subquery() -> None:
+    guard = SQLGuard(
+        allowed_tables=frozenset({"regions", "sales", "customers"}),
+        tenant_scoped_tables=frozenset({"sales", "customers"}),
+        tenant_enforcement="inject",
+        max_rows=25,
+    )
+
+    plain = guard.validate("SELECT revenue_eur FROM sales")
+    assert "sales.tenant_id = :tenant_id" in plain
+
+    or_bypass = guard.validate("SELECT * FROM sales WHERE revenue_eur > 100 OR deals_closed > 5")
+    assert "(revenue_eur > 100 OR deals_closed > 5) AND sales.tenant_id = :tenant_id" in or_bypass
+
+    already_scoped = guard.validate(
+        "SELECT s.revenue_eur FROM sales s WHERE s.tenant_id = :tenant_id"
+    )
+    assert already_scoped.count(":tenant_id") == 1
+
+    cte_and_subquery = guard.validate(
+        "WITH yearly AS ("
+        "  SELECT region_id, SUM(revenue_eur) AS total FROM sales GROUP BY region_id"
+        ") "
+        "SELECT r.name, yearly.total FROM yearly "
+        "JOIN regions r ON yearly.region_id = r.region_id "
+        "WHERE r.region_id IN (SELECT region_id FROM customers WHERE nrr_pct > 100 OR sector = 'X')"
+    )
+    assert "sales.tenant_id = :tenant_id" in cte_and_subquery
+    assert (
+        "(nrr_pct > 100 OR sector = 'X') AND customers.tenant_id = :tenant_id" in cte_and_subquery
+    )
+
+    regions_only = guard.validate("SELECT name FROM regions")
+    assert ":tenant_id" not in regions_only
+
+    with pytest.raises(SQLPolicyViolation, match="shadow tenant-scoped"):
+        guard.validate("WITH sales AS (SELECT name FROM regions) SELECT * FROM sales")
+
+
+def test_sql_guard_reject_mode_requires_conjunctive_parameterized_tenant_filter() -> None:
+    guard = SQLGuard(
+        allowed_tables=frozenset({"regions", "sales", "customers"}),
+        tenant_scoped_tables=frozenset({"sales", "customers"}),
+        tenant_enforcement="reject",
+        max_rows=25,
+    )
+
+    ok_sql = guard.validate(
+        "SELECT s.revenue_eur FROM sales s WHERE s.tenant_id = :tenant_id AND s.fiscal_year = 2025"
+    )
+    assert "s.tenant_id = :tenant_id" in ok_sql
+
+    assert ":tenant_id" not in guard.validate("SELECT name FROM regions")
+
+    for bad_sql in (
+        "SELECT revenue_eur FROM sales",
+        "SELECT revenue_eur FROM sales WHERE tenant_id = 'beta-corp'",
+        "SELECT revenue_eur FROM sales WHERE tenant_id = :tenant_id OR 1 = 1",
+    ):
+        with pytest.raises(SQLPolicyViolation, match="must filter by"):
+            guard.validate(bad_sql)
+
+
 def test_mcp_tool_policy_blocks_shadow_write_poisoning_and_cross_tenant() -> None:
     policy = ToolPolicy(
         allowed_tools=frozenset({"get_key_accounts", "delete_account"}),

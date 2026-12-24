@@ -1,12 +1,16 @@
 """Safe read-only SQL research tool protected by SQLGuard AST validation and SQLite query_only."""
 
 import hashlib
+import re
 import sqlite3
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from enterprise_research_agent.schemas.research import Evidence, ToolName
-from enterprise_research_agent.security.sql_guard import SQLGuard
+from enterprise_research_agent.security.sql_guard import SQLGuard, SQLPolicyViolation
+
+_YEAR_TOKEN_RE = re.compile(r"\b20\d{2}\b")
 
 DEMO_SQL_SCHEMA_AND_SEED = """
 CREATE TABLE IF NOT EXISTS regions (
@@ -27,6 +31,7 @@ CREATE TABLE IF NOT EXISTS customers (
 CREATE TABLE IF NOT EXISTS sales (
     sale_id INTEGER PRIMARY KEY,
     region_id INTEGER NOT NULL REFERENCES regions(region_id),
+    tenant_id TEXT NOT NULL,
     fiscal_year INTEGER NOT NULL,
     quarter TEXT NOT NULL,
     revenue_eur REAL NOT NULL,
@@ -46,24 +51,32 @@ INSERT OR IGNORE INTO customers (customer_id, name, region_id, sector, tenant_id
     (4, 'Beta Robotics GmbH', 3, 'Robotics', 'beta-corp', 121.0);
 
 INSERT OR IGNORE INTO sales
-    (sale_id, region_id, fiscal_year, quarter, revenue_eur, deals_closed)
+    (sale_id, region_id, tenant_id, fiscal_year, quarter, revenue_eur, deals_closed)
 VALUES
-    (1, 1, 2024, 'H1', 1710000.0, 14),
-    (2, 1, 2024, 'H2', 1850000.0, 16),
-    (3, 1, 2025, 'H1', 1980000.0, 18),
-    (4, 1, 2025, 'H2', 2220000.0, 22),
-    (5, 2, 2024, 'H1', 1380000.0, 11),
-    (6, 2, 2024, 'H2', 1460000.0, 12),
-    (7, 2, 2025, 'H1', 1510000.0, 13),
-    (8, 2, 2025, 'H2', 1590000.0, 14),
-    (9, 3, 2024, 'H1', 1020000.0, 9),
-    (10, 3, 2024, 'H2', 1080000.0, 10),
-    (11, 3, 2025, 'H1', 1140000.0, 11),
-    (12, 3, 2025, 'H2', 1210000.0, 12),
-    (13, 4, 2024, 'H1', 820000.0, 7),
-    (14, 4, 2024, 'H2', 880000.0, 8),
-    (15, 4, 2025, 'H1', 890000.0, 8),
-    (16, 4, 2025, 'H2', 930000.0, 9);
+    (1, 1, 'acme', 2024, 'H1', 1710000.0, 14),
+    (2, 1, 'acme', 2024, 'H2', 1850000.0, 16),
+    (3, 1, 'acme', 2025, 'H1', 1980000.0, 18),
+    (4, 1, 'acme', 2025, 'H2', 2220000.0, 22),
+    (5, 2, 'acme', 2024, 'H1', 1380000.0, 11),
+    (6, 2, 'acme', 2024, 'H2', 1460000.0, 12),
+    (7, 2, 'acme', 2025, 'H1', 1510000.0, 13),
+    (8, 2, 'acme', 2025, 'H2', 1590000.0, 14),
+    (9, 3, 'acme', 2024, 'H1', 1020000.0, 9),
+    (10, 3, 'acme', 2024, 'H2', 1080000.0, 10),
+    (11, 3, 'acme', 2025, 'H1', 1140000.0, 11),
+    (12, 3, 'acme', 2025, 'H2', 1210000.0, 12),
+    (13, 4, 'acme', 2024, 'H1', 820000.0, 7),
+    (14, 4, 'acme', 2024, 'H2', 880000.0, 8),
+    (15, 4, 'acme', 2025, 'H1', 890000.0, 8),
+    (16, 4, 'acme', 2025, 'H2', 930000.0, 9),
+    (17, 3, 'beta-corp', 2024, 'H1', 500000.0, 5),
+    (18, 3, 'beta-corp', 2024, 'H2', 550000.0, 6),
+    (19, 3, 'beta-corp', 2025, 'H1', 620000.0, 7),
+    (20, 3, 'beta-corp', 2025, 'H2', 740000.0, 8),
+    (21, 1, 'beta-corp', 2024, 'H1', 400000.0, 4),
+    (22, 1, 'beta-corp', 2024, 'H2', 450000.0, 5),
+    (23, 1, 'beta-corp', 2025, 'H1', 510000.0, 6),
+    (24, 1, 'beta-corp', 2025, 'H2', 540000.0, 6);
 """
 
 
@@ -89,7 +102,7 @@ def _format_rows(columns: list[str], rows: list[tuple[Any, ...]]) -> str:
 
 
 class SafeSQLTool:
-    """Read-only SQL ResearchTool combining AST guardrails and SQLite query_only mode."""
+    """Read-only SQL ResearchTool combining AST guardrails, tenant scoping, and query_only."""
 
     name: ToolName = "sql_query"
 
@@ -104,6 +117,7 @@ class SafeSQLTool:
         self._connection = connection or create_seeded_sqlite_connection(db_path=db_path)
         self.guard = guard or SQLGuard(
             allowed_tables=frozenset({"regions", "sales", "customers"}),
+            tenant_scoped_tables=frozenset({"sales", "customers"}),
             max_rows=50,
             dialect="sqlite",
         )
@@ -113,32 +127,45 @@ class SafeSQLTool:
         if self._owns_connection:
             self._connection.close()
 
-    def _plan_sql(self, query: str, *, tenant_id: str | None = None) -> tuple[str, str]:
-        """Map natural-language business queries onto clean guarded SQL queries."""
+    def _plan_sql(self, query: str) -> tuple[str, str]:
+        """Map natural-language business queries onto parameterized, tenant-scoped SQL queries."""
         normalized = query.lower()
+        distinct_years = set(_YEAR_TOKEN_RE.findall(normalized))
 
         if (
-            ("2024" in normalized and "2025" in normalized)
+            len(distinct_years) >= 2
             or "yoy" in normalized
             or "crecimiento" in normalized
+            or "growth" in normalized
         ):
             sql = (
-                "WITH yearly AS ("
+                "WITH latest_year AS ("
+                "  SELECT MAX(s.fiscal_year) AS max_year "
+                "  FROM sales s "
+                "  WHERE s.tenant_id = :tenant_id"
+                "), "
+                "yearly AS ("
                 "  SELECT r.name AS region, s.fiscal_year, SUM(s.revenue_eur) AS total_eur "
                 "  FROM sales s "
                 "  JOIN regions r ON s.region_id = r.region_id "
+                "  WHERE s.tenant_id = :tenant_id "
                 "  GROUP BY r.name, s.fiscal_year"
                 ") "
-                "SELECT y25.region, "
-                "ROUND(y24.total_eur, 0) AS revenue_2024_eur, "
-                "ROUND(y25.total_eur, 0) AS revenue_2025_eur, "
-                "ROUND(((y25.total_eur - y24.total_eur) / y24.total_eur) * 100.0, 1) AS yoy_pct "
-                "FROM yearly y25 "
-                "JOIN yearly y24 ON y25.region = y24.region "
-                "WHERE y25.fiscal_year = 2025 AND y24.fiscal_year = 2024 "
+                "SELECT y_curr.region, "
+                "y_prev.fiscal_year AS prev_year, "
+                "ROUND(y_prev.total_eur, 0) AS prev_revenue_eur, "
+                "y_curr.fiscal_year AS current_year, "
+                "ROUND(y_curr.total_eur, 0) AS current_revenue_eur, "
+                "ROUND(((y_curr.total_eur - y_prev.total_eur) / y_prev.total_eur) * 100.0, 1) "
+                "AS yoy_pct "
+                "FROM yearly y_curr "
+                "JOIN latest_year ly ON y_curr.fiscal_year = ly.max_year "
+                "JOIN yearly y_prev "
+                "  ON y_curr.region = y_prev.region "
+                " AND y_prev.fiscal_year = ly.max_year - 1 "
                 "ORDER BY yoy_pct DESC"
             )
-            return "2024 vs 2025 Regional YoY Growth (SQL)", sql
+            return "Regional YoY Growth (SQL)", sql
 
         has_sales_terms = any(
             word in normalized
@@ -147,48 +174,57 @@ class SafeSQLTool:
         if not has_sales_terms and any(
             word in normalized for word in ("customer", "cliente", "account", "nrr", "sector")
         ):
-            if tenant_id is not None:
-                safe_tenant = tenant_id.replace("'", "")
-                sql = (
-                    "SELECT c.name AS customer, r.name AS region, c.sector, c.nrr_pct "
-                    "FROM customers c "
-                    "JOIN regions r ON c.region_id = r.region_id "
-                    f"WHERE c.tenant_id = '{safe_tenant}' "
-                    "ORDER BY c.nrr_pct DESC"
-                )
-            else:
-                sql = (
-                    "SELECT r.name AS region, COUNT(c.customer_id) AS customer_count, "
-                    "ROUND(AVG(c.nrr_pct), 1) AS avg_nrr_pct "
-                    "FROM customers c "
-                    "JOIN regions r ON c.region_id = r.region_id "
-                    "GROUP BY r.name "
-                    "ORDER BY avg_nrr_pct DESC"
-                )
+            sql = (
+                "SELECT c.name AS customer, r.name AS region, c.sector, c.nrr_pct "
+                "FROM customers c "
+                "JOIN regions r ON c.region_id = r.region_id "
+                "WHERE c.tenant_id = :tenant_id "
+                "ORDER BY c.nrr_pct DESC"
+            )
             return "Customer Retention by Region (SQL)", sql
 
         sql = (
+            "WITH latest_year AS ("
+            "  SELECT MAX(s.fiscal_year) AS max_year "
+            "  FROM sales s "
+            "  WHERE s.tenant_id = :tenant_id"
+            ") "
             "SELECT r.name AS region, s.fiscal_year, "
             "ROUND(SUM(s.revenue_eur), 0) AS total_revenue_eur, "
             "SUM(s.deals_closed) AS total_deals "
             "FROM sales s "
             "JOIN regions r ON s.region_id = r.region_id "
-            "WHERE s.fiscal_year = 2025 "
+            "JOIN latest_year ly ON s.fiscal_year = ly.max_year "
+            "WHERE s.tenant_id = :tenant_id "
             "GROUP BY r.name, s.fiscal_year "
             "ORDER BY total_revenue_eur DESC"
         )
-        return "2025 Regional Sales Summary (SQL)", sql
+        return "Regional Sales Summary (Latest Fiscal Year, SQL)", sql
 
     def execute_sql(
         self,
         sql: str,
         *,
+        params: Mapping[str, Any] | Sequence[Any] | None = None,
         title: str = "SQL Query Result",
         tenant_id: str | None = None,
     ) -> Evidence:
-        """Validate SQL via SQLGuard and execute in read-only mode, returning Evidence."""
+        """Validate SQL via SQLGuard and execute with bound parameters in read-only mode."""
         validated_sql = self.guard.validate(sql)
-        cursor = self._connection.execute(validated_sql)
+        tenant_param = f":{self.guard.tenant_param_name}"
+
+        if params is None or isinstance(params, Mapping):
+            bound_params: dict[str, Any] = dict(params) if params is not None else {}
+            bound_params[self.guard.tenant_param_name] = tenant_id
+            cursor = self._connection.execute(validated_sql, bound_params)
+        else:
+            if tenant_param in validated_sql:
+                raise SQLPolicyViolation(
+                    "Positional parameters cannot be combined with enforced tenant scoping; "
+                    "pass named parameters as a mapping."
+                )
+            cursor = self._connection.execute(validated_sql, tuple(params))
+
         columns = [desc[0] for desc in (cursor.description or ())]
         rows = [tuple(row) for row in cursor.fetchall()]
 
@@ -206,5 +242,5 @@ class SafeSQLTool:
         )
 
     async def run(self, query: str, *, tenant_id: str | None = None) -> list[Evidence]:
-        title, sql = self._plan_sql(query, tenant_id=tenant_id)
+        title, sql = self._plan_sql(query)
         return [self.execute_sql(sql, title=title, tenant_id=tenant_id)]

@@ -19,20 +19,137 @@ from enterprise_research_agent.tools import (
 async def test_safe_sql_tool_executes_seeded_sales_yoy_and_tenant_customer_queries() -> None:
     tool = SafeSQLTool()
 
-    sales_2025 = await tool.run("Facturación por región en 2025")
-    assert len(sales_2025) == 1
-    assert sales_2025[0].source_type == "sql_query"
-    assert sales_2025[0].trust_level == "verified_internal"
-    assert "North" in sales_2025[0].content
-    assert "4200000" in sales_2025[0].content
+    sales_latest = await tool.run("Facturación por región en 2025", tenant_id="acme")
+    assert len(sales_latest) == 1
+    assert sales_latest[0].source_type == "sql_query"
+    assert sales_latest[0].trust_level == "verified_internal"
+    assert "North" in sales_latest[0].content
+    assert "4200000" in sales_latest[0].content
+    assert "1360000" not in sales_latest[0].content
 
-    yoy = await tool.run("Compara crecimiento YoY entre 2024 y 2025 por región")
+    yoy = await tool.run(
+        "Compara crecimiento YoY entre 2024 y 2025 por región",
+        tenant_id="acme",
+    )
     assert "18.0" in yoy[0].content
     assert "9.2" in yoy[0].content
+    assert "29.5" not in yoy[0].content
 
     acme_customers = await tool.run("List customer NRR by region", tenant_id="acme")
     assert "ACME Industrial" in acme_customers[0].content
     assert "Beta Robotics GmbH" not in acme_customers[0].content
+    tool.close()
+
+
+async def test_safe_sql_tool_blocks_tenant_sqli_and_isolates_sales_across_tenants() -> None:
+    tool = SafeSQLTool()
+    sqli_tenant = "acme' OR '1'='1"
+
+    sqli_customers = await tool.run("List customer NRR by region", tenant_id=sqli_tenant)
+    assert sqli_customers[0].metadata["row_count"] == 0
+    assert "Beta Robotics GmbH" not in sqli_customers[0].content
+    assert "ACME Industrial" not in sqli_customers[0].content
+
+    sqli_sales = await tool.run("Facturación por región", tenant_id=sqli_tenant)
+    assert sqli_sales[0].metadata["row_count"] == 0
+    assert "4200000" not in sqli_sales[0].content
+    assert "1360000" not in sqli_sales[0].content
+
+    beta_sales = await tool.run("Facturación por región", tenant_id="beta-corp")
+    assert "1360000" in beta_sales[0].content
+    assert "1050000" in beta_sales[0].content
+    assert "4200000" not in beta_sales[0].content
+
+    beta_yoy = await tool.run("Compara crecimiento YoY por región", tenant_id="beta-corp")
+    assert "29.5" in beta_yoy[0].content
+    assert "23.5" in beta_yoy[0].content
+    assert "18.0" not in beta_yoy[0].content
+
+    unscoped_sales = await tool.run("Facturación por región", tenant_id=None)
+    assert unscoped_sales[0].metadata["row_count"] == 0
+
+    # Raw SELECT without WHERE on sales is automatically rewritten with :tenant_id scoping.
+    direct_sales = tool.execute_sql(
+        "SELECT tenant_id, revenue_eur FROM sales",
+        tenant_id="acme",
+    )
+    assert "sales.tenant_id = :tenant_id" in direct_sales.content
+    assert "beta-corp" not in direct_sales.content
+    assert "acme" in direct_sales.content
+
+    # OR bypass attempt targeting beta-corp cannot leak beta-corp rows.
+    bypass_attempt = tool.execute_sql(
+        "SELECT tenant_id, revenue_eur FROM sales WHERE tenant_id = 'beta-corp' OR 1 = 1",
+        tenant_id="acme",
+    )
+    results_section = bypass_attempt.content.split("Results:\n", 1)[1]
+    assert "beta-corp" not in results_section
+    assert "500000" not in results_section
+    assert "620000" not in results_section
+
+    # Caller params dict cannot override the authoritative tenant_id argument.
+    override_attempt = tool.execute_sql(
+        "SELECT name FROM customers WHERE tenant_id = :tenant_id",
+        params={"tenant_id": "beta-corp"},
+        tenant_id="acme",
+    )
+    assert "ACME Industrial" in override_attempt.content
+    assert "Beta Robotics GmbH" not in override_attempt.content
+
+    # Positional parameters work on non-tenant-scoped reference tables, rejected on scoped tables.
+    region_ev = tool.execute_sql("SELECT name FROM regions WHERE region_id = ?", params=(1,))
+    assert "North" in region_ev.content
+    with pytest.raises(SQLPolicyViolation, match="Positional parameters"):
+        tool.execute_sql("SELECT revenue_eur FROM sales WHERE region_id = ?", params=(1,))
+    tool.close()
+
+
+async def test_safe_sql_tool_queries_latest_available_fiscal_year_dynamically() -> None:
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE regions (
+            region_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            country_group TEXT NOT NULL
+        );
+        CREATE TABLE customers (
+            customer_id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            region_id INTEGER NOT NULL,
+            sector TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            nrr_pct REAL NOT NULL
+        );
+        CREATE TABLE sales (
+            sale_id INTEGER PRIMARY KEY,
+            region_id INTEGER NOT NULL,
+            tenant_id TEXT NOT NULL,
+            fiscal_year INTEGER NOT NULL,
+            quarter TEXT NOT NULL,
+            revenue_eur REAL NOT NULL,
+            deals_closed INTEGER NOT NULL
+        );
+        INSERT INTO regions VALUES (1, 'North', 'Spain');
+        INSERT INTO sales VALUES
+            (1, 1, 'acme', 2025, 'H1', 1000000.0, 10),
+            (2, 1, 'acme', 2026, 'H1', 1250000.0, 12);
+        """
+    )
+    conn.commit()
+    conn.execute("PRAGMA query_only = ON;")
+
+    tool = SafeSQLTool(connection=conn)
+    latest = await tool.run("Resumen de ventas por región", tenant_id="acme")
+    assert "2026" in latest[0].content
+    assert "1250000" in latest[0].content
+
+    yoy = await tool.run("Crecimiento YoY por región", tenant_id="acme")
+    assert "2025" in yoy[0].content
+    assert "2026" in yoy[0].content
+    assert "25.0" in yoy[0].content
+    conn.close()
 
 
 def test_safe_sql_enforces_engine_read_only_and_ast_guard() -> None:
