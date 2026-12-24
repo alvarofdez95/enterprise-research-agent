@@ -10,7 +10,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from enterprise_research_agent.api import create_app
+from enterprise_research_agent.api import create_app, hash_api_key, issue_jwt
 from enterprise_research_agent.config import Settings
 from enterprise_research_agent.graph import builder as graph_builder_module
 from enterprise_research_agent.observability import AUDIT_LOGGER_NAME
@@ -24,6 +24,45 @@ from enterprise_research_agent.tools import (
 )
 
 api_app_module = importlib.import_module("enterprise_research_agent.api.app")
+
+ACME_API_KEY = "era_test_acme_key_001"
+BETA_API_KEY = "era_test_beta_key_002"
+ADMIN_API_KEY = "era_test_admin_key_003"
+TEST_JWT_SECRET = "era-test-jwt-signing-secret"
+
+
+def _auth_settings(**overrides: Any) -> Settings:
+    keys_payload = json.dumps(
+        [
+            {
+                "key_id": "acme-key",
+                "key_hash": hash_api_key(ACME_API_KEY),
+                "tenant_id": "acme",
+                "role": "user",
+            },
+            {
+                "key_id": "beta-key",
+                "key_hash": hash_api_key(BETA_API_KEY),
+                "tenant_id": "beta-corp",
+                "role": "user",
+            },
+            {
+                "key_id": "admin-key",
+                "key_hash": hash_api_key(ADMIN_API_KEY),
+                "tenant_id": None,
+                "role": "admin",
+            },
+        ]
+    )
+    return Settings(
+        api_auth_keys=SecretStr(keys_payload),
+        api_jwt_secret=SecretStr(TEST_JWT_SECRET),
+        **overrides,
+    )
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
 
 
 async def test_health_and_graph_endpoints_return_redacted_status_and_mermaid() -> None:
@@ -48,15 +87,16 @@ async def test_health_and_graph_endpoints_return_redacted_status_and_mermaid() -
 
 
 async def test_research_endpoint_runs_multisource_pipeline_with_tenant_isolation() -> None:
-    application = create_app(settings=Settings())
+    application = create_app(settings=_auth_settings())
     transport = httpx.ASGITransport(app=application)
 
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # tenant_id is intentionally omitted from body and derived strictly from the Bearer token.
         res = await client.post(
             "/research",
+            headers=_bearer(ACME_API_KEY),
             json={
                 "query": "Compara ventas de 2025 con tendencias del mercado europeo y CRM",
-                "tenant_id": "acme",
                 "include_markdown": True,
                 "include_audit_trail": True,
             },
@@ -68,23 +108,107 @@ async def test_research_endpoint_runs_multisource_pipeline_with_tenant_isolation
         assert body["markdown"] is not None
         assert "## Sources" in body["markdown"]
         assert body["audit_trail"][0]["event_type"] == "run_started"
+        assert body["audit_trail"][0]["tenant_id"] == "acme"
         assert body["audit_trail"][-1]["event_type"] == "run_completed"
         assert all("beta_tenant_confidential" not in ev["origin_id"] for ev in body["evidence"])
 
 
+async def test_research_endpoint_enforces_bearer_auth_jwt_and_blocks_cross_tenant_override() -> (
+    None
+):
+    application = create_app(settings=_auth_settings())
+    transport = httpx.ASGITransport(app=application)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Missing token -> 401
+        no_auth = await client.post("/research", json={"query": "Compara ventas"})
+        assert no_auth.status_code == 401
+        assert no_auth.headers.get("www-authenticate") == "Bearer"
+
+        # 2. Invalid token -> 401
+        bad_auth = await client.post(
+            "/research",
+            headers=_bearer("era_test_invalid_token"),
+            json={"query": "Compara ventas"},
+        )
+        assert bad_auth.status_code == 401
+
+        # 3. ACME user trying to request beta-corp in body -> 403 Forbidden
+        spoof_res = await client.post(
+            "/research",
+            headers=_bearer(ACME_API_KEY),
+            json={
+                "query": "Check internal documents about Project Horizon acquisition",
+                "tenant_id": "beta-corp",
+            },
+        )
+        assert spoof_res.status_code == 403
+        assert "cross-tenant" in spoof_res.json()["detail"].lower()
+
+        # 4. Signed HS256 JWT derives beta-corp tenant automatically
+        beta_jwt = issue_jwt(
+            subject="analyst@beta.example",
+            tenant_id="beta-corp",
+            role="user",
+            secret=TEST_JWT_SECRET,
+        )
+        jwt_res = await client.post(
+            "/research",
+            headers=_bearer(beta_jwt),
+            json={"query": "Check internal documents about Project Horizon acquisition"},
+        )
+        assert jwt_res.status_code == 200
+        jwt_body = jwt_res.json()
+        assert jwt_body["audit_trail"][0]["tenant_id"] == "beta-corp"
+        assert any("beta_tenant_confidential" in ev["origin_id"] for ev in jwt_body["evidence"])
+
+        # 5. Admin token is explicitly allowed to scope tenant_id via request body
+        admin_res = await client.post(
+            "/research",
+            headers=_bearer(ADMIN_API_KEY),
+            json={
+                "query": "Check internal documents about Project Horizon acquisition",
+                "tenant_id": "beta-corp",
+            },
+        )
+        assert admin_res.status_code == 200
+        assert any(
+            "beta_tenant_confidential" in ev["origin_id"] for ev in admin_res.json()["evidence"]
+        )
+
+    # 6. App without configured credentials fails closed with 401
+    unconfigured_app = create_app(settings=Settings())
+    unconfigured_transport = httpx.ASGITransport(app=unconfigured_app)
+    async with httpx.AsyncClient(
+        transport=unconfigured_transport,
+        base_url="http://testserver",
+    ) as client:
+        denied = await client.post(
+            "/research",
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "Compara ventas"},
+        )
+        assert denied.status_code == 401
+
+
 async def test_research_endpoint_returns_429_when_budget_exceeded_and_422_on_blank_query() -> None:
     tight_app = create_app(
-        settings=Settings(),
+        settings=_auth_settings(),
         budget_guard=BudgetGuard(max_steps=2, max_tokens=16_000),
     )
     transport = httpx.ASGITransport(app=tight_app)
 
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        blank_res = await client.post("/research", json={"query": "   "})
+        blank_res = await client.post(
+            "/research",
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "   "},
+        )
         assert blank_res.status_code == 422
 
         budget_res = await client.post(
             "/research",
+            headers=_bearer(ACME_API_KEY),
             json={"query": "Compara ventas de 2025 con documentos internos"},
         )
         assert budget_res.status_code == 429
@@ -123,7 +247,7 @@ async def test_lifespan_builds_tools_and_graph_once_across_requests(
     monkeypatch.setattr(graph_builder_module, "build_research_graph", _counting_graph)
     monkeypatch.setattr(RAGRetriever, "ingest_directory", _counting_ingest)
 
-    application = create_app(settings=Settings())
+    application = create_app(settings=_auth_settings())
     assert registry_calls == 0
     assert graph_calls == 0
 
@@ -141,17 +265,13 @@ async def test_lifespan_builds_tools_and_graph_once_across_requests(
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             first_res = await client.post(
                 "/research",
-                json={
-                    "query": "Compara ventas de 2025 con documentos internos",
-                    "tenant_id": "acme",
-                },
+                headers=_bearer(ACME_API_KEY),
+                json={"query": "Compara ventas de 2025 con documentos internos"},
             )
             second_res = await client.post(
                 "/research",
-                json={
-                    "query": "Check internal documents about Project Horizon acquisition",
-                    "tenant_id": "beta-corp",
-                },
+                headers=_bearer(BETA_API_KEY),
+                json={"query": "Check internal documents about Project Horizon acquisition"},
             )
             first_graph = await client.get("/graph")
             second_graph = await client.get("/graph")
@@ -207,18 +327,20 @@ async def test_graph_and_research_do_not_recompile_without_lifespan(
     monkeypatch.setattr(graph_builder_module, "build_research_graph", _counting_graph)
     monkeypatch.setattr(RAGRetriever, "ingest_directory", _counting_ingest)
 
-    application = create_app(settings=Settings())
+    application = create_app(settings=_auth_settings())
     transport = httpx.ASGITransport(app=application)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         g1 = await client.get("/graph")
         g2 = await client.get("/graph")
         r1 = await client.post(
             "/research",
-            json={"query": "Resume documentos internos de ventas", "tenant_id": "acme"},
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "Resume documentos internos de ventas"},
         )
         r2 = await client.post(
             "/research",
-            json={"query": "Resume politica interna AI Act", "tenant_id": "acme"},
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "Resume politica interna AI Act"},
         )
 
     assert g1.status_code == 200

@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = None
     langsmith_api_key: SecretStr | None = None
 
+    # API authentication (hashed API keys JSON and/or HS256 JWT signing secret)
+    api_auth_keys: SecretStr | None = None
+    api_key_hash_pepper: SecretStr | None = None
+    api_jwt_secret: SecretStr | None = None
+    api_jwt_issuer: str = "enterprise-research-agent"
+
     # External integrations & observability
     mcp_server_url: str | None = None
     langsmith_project: str = "enterprise-research-agent"
@@ -58,6 +64,9 @@ class Settings(BaseSettings):
         "tavily_api_key",
         "database_url",
         "langsmith_api_key",
+        "api_auth_keys",
+        "api_key_hash_pepper",
+        "api_jwt_secret",
         mode="before",
     )
     @classmethod
@@ -102,6 +111,8 @@ class Settings(BaseSettings):
                 "tavily_api_key": self.tavily_api_key is not None,
                 "database_url": self.database_url is not None,
                 "langsmith_api_key": self.langsmith_api_key is not None,
+                "api_auth_keys": self.api_auth_keys is not None,
+                "api_jwt_secret": self.api_jwt_secret is not None,
             },
         }
 

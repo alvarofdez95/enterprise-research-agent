@@ -4,12 +4,19 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from langgraph.graph.state import CompiledStateGraph
 
 from enterprise_research_agent import __version__
+from enterprise_research_agent.api.auth import (
+    AuthenticationError,
+    AuthorizationError,
+    AuthPrincipal,
+    AuthService,
+    resolve_effective_tenant,
+)
 from enterprise_research_agent.api.schemas import (
     GraphStructureResponse,
     HealthResponse,
@@ -37,6 +44,7 @@ class _AppRuntime:
     llm: LLMClient
     tools: Mapping[ToolName, ResearchTool]
     budget_guard: BudgetGuard
+    auth_service: AuthService
     graph: CompiledStateGraph[ResearchState, None, Any, Any]
     graph_topology: GraphStructureResponse
     owns_tools: bool
@@ -62,6 +70,7 @@ def create_app(
     llm: LLMClient | None = None,
     tools: Mapping[ToolName, ResearchTool] | None = None,
     budget_guard: BudgetGuard | None = None,
+    auth_service: AuthService | None = None,
 ) -> FastAPI:
     """Create the FastAPI application without eagerly loading environment secrets at import time."""
     init_lock = asyncio.Lock()
@@ -84,6 +93,7 @@ def create_app(
                 max_steps=active_settings.max_agent_steps,
                 max_tokens=active_settings.max_tokens_budget,
             )
+            active_auth = auth_service or AuthService.from_settings(active_settings)
             compiled_graph = build_research_graph(
                 llm=active_llm,
                 tools=active_tools,
@@ -95,6 +105,7 @@ def create_app(
                 llm=active_llm,
                 tools=active_tools,
                 budget_guard=active_guard,
+                auth_service=active_auth,
                 graph=compiled_graph,
                 graph_topology=_compute_graph_topology(compiled_graph),
                 owns_tools=owns_tools,
@@ -104,6 +115,7 @@ def create_app(
             application.state.llm = active_llm
             application.state.tools = active_tools
             application.state.budget_guard = active_guard
+            application.state.auth_service = active_auth
             application.state.graph = compiled_graph
             return runtime
 
@@ -152,7 +164,15 @@ def create_app(
         finally:
             if runtime.owns_tools:
                 close_tool_registry(runtime.tools)
-            for attr in ("runtime", "settings", "llm", "tools", "budget_guard", "graph"):
+            for attr in (
+                "runtime",
+                "settings",
+                "llm",
+                "tools",
+                "budget_guard",
+                "auth_service",
+                "graph",
+            ):
                 if hasattr(application.state, attr):
                     delattr(application.state, attr)
 
@@ -181,21 +201,65 @@ def create_app(
             config=active.public_summary(),
         )
 
+    async def _require_principal(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> AuthPrincipal:
+        runtime = await _ensure_runtime(application)
+        try:
+            return runtime.auth_service.authenticate_header(authorization)
+        except AuthenticationError as exc:
+            emit_audit_event(
+                run_id="auth",
+                event_type="auth_denied",
+                node="api_auth",
+                status="warning",
+                details={"reason": str(exc)},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+
     @application.get("/graph", response_model=GraphStructureResponse, tags=["system"])
     async def graph_topology() -> GraphStructureResponse:
         runtime = await _ensure_runtime(application)
         return runtime.graph_topology
 
     @application.post("/research", response_model=ResearchResponse, tags=["research"])
-    async def research(payload: ResearchRequest) -> ResearchResponse:
+    async def research(
+        payload: ResearchRequest,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> ResearchResponse:
         runtime = await _ensure_runtime(application)
+        try:
+            effective_tenant_id = resolve_effective_tenant(principal, payload.tenant_id)
+        except AuthorizationError as exc:
+            emit_audit_event(
+                run_id="auth",
+                event_type="auth_denied",
+                node="api_auth",
+                tenant_id=principal.tenant_id,
+                status="warning",
+                details={
+                    "subject": principal.subject,
+                    "role": principal.role,
+                    "requested_tenant_id": payload.tenant_id,
+                    "reason": str(exc),
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
+
         try:
             result = await run_research(
                 payload.query,
                 llm=runtime.llm,
                 tools=runtime.tools,
                 settings=runtime.settings,
-                tenant_id=payload.tenant_id,
+                tenant_id=effective_tenant_id,
                 budget_guard=runtime.budget_guard,
                 graph=runtime.graph,
             )

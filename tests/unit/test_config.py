@@ -19,6 +19,9 @@ ENV_KEYS = (
     "TAVILY_API_KEY",
     "DATABASE_URL",
     "LANGSMITH_API_KEY",
+    "API_AUTH_KEYS",
+    "API_KEY_HASH_PEPPER",
+    "API_JWT_SECRET",
     "MCP_SERVER_URL",
     "MAX_AGENT_STEPS",
     "MAX_TOKENS_BUDGET",
@@ -80,7 +83,30 @@ def test_secrets_are_masked_in_repr_and_public_summary(
         "tavily_api_key": False,
         "database_url": True,
         "langsmith_api_key": False,
+        "api_auth_keys": False,
+        "api_jwt_secret": False,
     }
+
+
+def test_auth_secrets_are_masked_in_repr_and_public_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_keys_json = '[{"key_id":"acme-1","key":"era_test_secret_key","tenant_id":"acme"}]'
+    jwt_secret = "jwt-signing-secret-do-not-leak"
+    monkeypatch.setenv("API_AUTH_KEYS", raw_keys_json)
+    monkeypatch.setenv("API_JWT_SECRET", jwt_secret)
+
+    settings = Settings()
+    summary = settings.public_summary()
+
+    assert "era_test_secret_key" not in repr(settings)
+    assert jwt_secret not in repr(settings)
+    assert "era_test_secret_key" not in str(summary)
+    assert jwt_secret not in str(summary)
+    creds = summary["credentials_configured"]
+    assert isinstance(creds, dict)
+    assert creds["api_auth_keys"] is True
+    assert creds["api_jwt_secret"] is True
 
 
 @pytest.mark.parametrize(
