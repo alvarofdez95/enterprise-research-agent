@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from langgraph.graph.state import CompiledStateGraph
 
 from enterprise_research_agent import __version__
@@ -16,6 +16,12 @@ from enterprise_research_agent.api.auth import (
     AuthPrincipal,
     AuthService,
     resolve_effective_tenant,
+)
+from enterprise_research_agent.api.middleware import (
+    BodySizeLimitMiddleware,
+    LazyCORSMiddleware,
+    SecurityHeadersMiddleware,
+    TenantRateLimiter,
 )
 from enterprise_research_agent.api.schemas import (
     GraphStructureResponse,
@@ -45,6 +51,7 @@ class _AppRuntime:
     tools: Mapping[ToolName, ResearchTool]
     budget_guard: BudgetGuard
     auth_service: AuthService
+    rate_limiter: TenantRateLimiter
     graph: CompiledStateGraph[ResearchState, None, Any, Any]
     graph_topology: GraphStructureResponse
     owns_tools: bool
@@ -71,6 +78,7 @@ def create_app(
     tools: Mapping[ToolName, ResearchTool] | None = None,
     budget_guard: BudgetGuard | None = None,
     auth_service: AuthService | None = None,
+    rate_limiter: TenantRateLimiter | None = None,
 ) -> FastAPI:
     """Create the FastAPI application without eagerly loading environment secrets at import time."""
     init_lock = asyncio.Lock()
@@ -94,6 +102,10 @@ def create_app(
                 max_tokens=active_settings.max_tokens_budget,
             )
             active_auth = auth_service or AuthService.from_settings(active_settings)
+            active_limiter = rate_limiter or TenantRateLimiter(
+                max_requests=active_settings.rate_limit_requests_per_window,
+                window_seconds=active_settings.rate_limit_window_seconds,
+            )
             compiled_graph = build_research_graph(
                 llm=active_llm,
                 tools=active_tools,
@@ -106,6 +118,7 @@ def create_app(
                 tools=active_tools,
                 budget_guard=active_guard,
                 auth_service=active_auth,
+                rate_limiter=active_limiter,
                 graph=compiled_graph,
                 graph_topology=_compute_graph_topology(compiled_graph),
                 owns_tools=owns_tools,
@@ -116,6 +129,7 @@ def create_app(
             application.state.tools = active_tools
             application.state.budget_guard = active_guard
             application.state.auth_service = active_auth
+            application.state.rate_limiter = active_limiter
             application.state.graph = compiled_graph
             return runtime
 
@@ -171,6 +185,7 @@ def create_app(
                 "tools",
                 "budget_guard",
                 "auth_service",
+                "rate_limiter",
                 "graph",
             ):
                 if hasattr(application.state, attr):
@@ -191,6 +206,11 @@ def create_app(
         if isinstance(cached, Settings):
             return cached
         return settings or get_settings()
+
+    # Middleware order (last added = outermost): SecurityHeaders -> CORS -> BodySizeLimit -> routes
+    application.add_middleware(BodySizeLimitMiddleware, settings_provider=_active_settings)
+    application.add_middleware(LazyCORSMiddleware, settings_provider=_active_settings)
+    application.add_middleware(SecurityHeadersMiddleware)
 
     @application.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:
@@ -229,6 +249,7 @@ def create_app(
     @application.post("/research", response_model=ResearchResponse, tags=["research"])
     async def research(
         payload: ResearchRequest,
+        response: Response,
         principal: Annotated[AuthPrincipal, Depends(_require_principal)],
     ) -> ResearchResponse:
         runtime = await _ensure_runtime(application)
@@ -252,6 +273,36 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=str(exc),
             ) from exc
+
+        rate_limit_key = (
+            f"tenant:{effective_tenant_id}"
+            if effective_tenant_id is not None
+            else f"subject:{principal.subject}"
+        )
+        decision = runtime.rate_limiter.check_and_record(rate_limit_key)
+        if not decision.allowed:
+            emit_audit_event(
+                run_id="rate_limit",
+                event_type="rate_limit_exceeded",
+                node="api_rate_limit",
+                tenant_id=effective_tenant_id,
+                status="warning",
+                details={
+                    "subject": principal.subject,
+                    "limit": decision.limit,
+                    "retry_after_seconds": decision.reset_after_seconds,
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"Rate limit exceeded ({decision.limit} requests per window). "
+                    f"Retry after {decision.reset_after_seconds}s."
+                ),
+                headers=decision.response_headers(),
+            )
+        for header_name, header_val in decision.response_headers().items():
+            response.headers[header_name] = header_val
 
         try:
             result = await run_research(

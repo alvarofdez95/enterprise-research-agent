@@ -22,6 +22,11 @@ ENV_KEYS = (
     "API_AUTH_KEYS",
     "API_KEY_HASH_PEPPER",
     "API_JWT_SECRET",
+    "CORS_ALLOWED_ORIGINS",
+    "CORS_ALLOW_CREDENTIALS",
+    "RATE_LIMIT_REQUESTS_PER_WINDOW",
+    "RATE_LIMIT_WINDOW_SECONDS",
+    "MAX_REQUEST_BODY_BYTES",
     "MCP_SERVER_URL",
     "MAX_AGENT_STEPS",
     "MAX_TOKENS_BUDGET",
@@ -137,6 +142,42 @@ def test_operational_guardrail_bounds() -> None:
 
     with pytest.raises(ValidationError):
         Settings(max_tokens_budget=100)
+
+    with pytest.raises(ValidationError):
+        Settings(rate_limit_requests_per_window=0)
+
+    with pytest.raises(ValidationError):
+        Settings(max_request_body_bytes=64)
+
+
+def test_cors_origins_parsing_and_wildcard_credential_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173, https://app.example.com/")
+    csv_settings = Settings()
+    assert csv_settings.cors_allowed_origins == [
+        "http://localhost:5173",
+        "https://app.example.com",
+    ]
+
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", '["https://console.example.com"]')
+    json_settings = Settings()
+    assert json_settings.cors_allowed_origins == ["https://console.example.com"]
+
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "")
+    assert Settings().cors_allowed_origins == []
+
+    # Wildcard '*' MUST be rejected when credentials are enabled.
+    with pytest.raises(ValidationError, match="Wildcard"):
+        Settings(cors_allowed_origins=["*"], cors_allow_credentials=True)
+
+    # Wildcard '*' is only permitted when credentials are explicitly disabled.
+    no_creds = Settings(cors_allowed_origins=["*"], cors_allow_credentials=False)
+    assert no_creds.cors_allowed_origins == ["*"]
+
+    # Non-HTTP(S) schemes are rejected.
+    with pytest.raises(ValidationError, match="http://"):
+        Settings(cors_allowed_origins=["ftp://invalid.example"])
 
 
 def test_get_settings_is_cached_and_resettable(monkeypatch: pytest.MonkeyPatch) -> None:

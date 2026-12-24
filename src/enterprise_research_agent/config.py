@@ -1,10 +1,11 @@
 """Application configuration with offline-first defaults and secret protection."""
 
+import json
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 LLMProvider = Literal["mock", "anthropic", "openai", "ollama"]
 WebSearchProvider = Literal["stub", "brave", "tavily"]
@@ -48,6 +49,13 @@ class Settings(BaseSettings):
     langsmith_project: str = "enterprise-research-agent"
     log_level: LogLevel = "INFO"
 
+    # API security: CORS, per-tenant rate limiting, and request body cap
+    cors_allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    cors_allow_credentials: bool = True
+    rate_limit_requests_per_window: int = Field(default=60, ge=1, le=100_000)
+    rate_limit_window_seconds: int = Field(default=60, ge=1, le=3_600)
+    max_request_body_bytes: int = Field(default=65_536, ge=256, le=10_485_760)
+
     # Operational and safety guardrails
     max_agent_steps: int = Field(default=8, ge=1, le=50)
     max_tools_per_query: int = Field(default=4, ge=1, le=10)
@@ -76,6 +84,45 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: object) -> object:
+        """Accept blank strings, comma-separated origins, JSON arrays, or Python sequences."""
+        if value is None:
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("CORS_ALLOWED_ORIGINS JSON must be a valid array.") from exc
+                if not isinstance(parsed, list):
+                    raise ValueError("CORS_ALLOWED_ORIGINS JSON must be an array of origin URLs.")
+                return [str(item).strip() for item in parsed if str(item).strip()]
+            return [part.strip() for part in stripped.split(",") if part.strip()]
+        if isinstance(value, (list, tuple, set)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return value
+
+    @field_validator("cors_allowed_origins", mode="after")
+    @classmethod
+    def _validate_cors_origin_schemes(cls, origins: list[str]) -> list[str]:
+        """Require explicit http(s) origin URLs (or wildcard when credentials are disabled)."""
+        cleaned: list[str] = []
+        for origin in origins:
+            if origin == "*":
+                cleaned.append(origin)
+                continue
+            if not origin.startswith(("http://", "https://")):
+                raise ValueError(
+                    f"Invalid CORS origin {origin!r}: must start with 'http://' or 'https://'."
+                )
+            cleaned.append(origin.rstrip("/"))
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_provider_requirements(self) -> "Settings":
         """Ensure required credentials exist for whichever active providers are selected."""
@@ -89,6 +136,11 @@ class Settings(BaseSettings):
             raise ValueError("TAVILY_API_KEY is required when WEB_SEARCH_PROVIDER='tavily'.")
         if self.retriever_backend == "pgvector" and self.database_url is None:
             raise ValueError("DATABASE_URL is required when RETRIEVER_BACKEND='pgvector'.")
+        if self.cors_allow_credentials and "*" in self.cors_allowed_origins:
+            raise ValueError(
+                "Wildcard '*' in CORS_ALLOWED_ORIGINS cannot be combined with "
+                "CORS_ALLOW_CREDENTIALS=true."
+            )
         return self
 
     def public_summary(self) -> dict[str, object]:
@@ -104,6 +156,10 @@ class Settings(BaseSettings):
             "max_tokens_budget": self.max_tokens_budget,
             "rag_top_k": self.rag_top_k,
             "web_search_results": self.web_search_results,
+            "cors_allowed_origins": list(self.cors_allowed_origins),
+            "rate_limit_requests_per_window": self.rate_limit_requests_per_window,
+            "rate_limit_window_seconds": self.rate_limit_window_seconds,
+            "max_request_body_bytes": self.max_request_body_bytes,
             "credentials_configured": {
                 "anthropic_api_key": self.anthropic_api_key is not None,
                 "openai_api_key": self.openai_api_key is not None,
