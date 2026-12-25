@@ -29,6 +29,7 @@ from enterprise_research_agent.security import (
     MCPPolicyViolation,
     SQLPolicyViolation,
 )
+from enterprise_research_agent.storage import SQLiteRunStore
 from enterprise_research_agent.tools import (
     MCPResearchTool,
     RAGResearchTool,
@@ -450,20 +451,32 @@ async def test_pgvector_startup_skips_warning_when_chunks_exist_and_redacts_erro
 
     populated_tools = create_stub_tool_registry()
     populated_tools["rag"] = RAGResearchTool(retriever=RAGRetriever(store=_PopulatedStore()))
-    populated_app = create_app(settings=pg_settings, tools=populated_tools)
+    populated_store = SQLiteRunStore()
+    populated_app = create_app(
+        settings=pg_settings,
+        tools=populated_tools,
+        run_store=populated_store,
+    )
 
     with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
         async with populated_app.router.lifespan_context(populated_app):
             pass
+    populated_store.close()
     assert not caplog.records
 
     broken_tools = create_stub_tool_registry()
     broken_tools["rag"] = RAGResearchTool(retriever=RAGRetriever(store=_BrokenStore()))
-    broken_app = create_app(settings=pg_settings, tools=broken_tools)
+    broken_store = SQLiteRunStore()
+    broken_app = create_app(
+        settings=pg_settings,
+        tools=broken_tools,
+        run_store=broken_store,
+    )
 
     with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
         async with broken_app.router.lifespan_context(broken_app):
             pass
+    broken_store.close()
 
     assert caplog.records
     logged = json.loads(caplog.records[-1].message)
@@ -1075,3 +1088,162 @@ async def test_research_stream_emits_sanitized_error_event_on_budget_or_runtime_
             "message": "An unexpected internal error occurred.",
             "run_id": "sse-crash-01",
         }
+
+
+async def test_runs_history_endpoints_enforce_tenant_isolation_audit_delete_and_exports() -> None:
+    store = SQLiteRunStore()
+    application = create_app(settings=_auth_settings(), run_store=store)
+    transport = httpx.ASGITransport(app=application)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # Unauthenticated access to /runs -> 401.
+        assert (await client.get("/runs")).status_code == 401
+
+        # Create one ACME run via POST /research and one via POST /research/stream.
+        acme_sync = await client.post(
+            "/research",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "run-acme-sync"},
+            json={"query": "Compara ventas de 2025 con documentos internos"},
+        )
+        assert acme_sync.status_code == 200
+
+        async with client.stream(
+            "POST",
+            "/research/stream",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "run-acme-sse"},
+            json={"query": "Revisa documentos internos de onboarding ACME"},
+        ) as sse_res:
+            assert sse_res.status_code == 200
+            await sse_res.aread()
+
+        # Create one Beta Corp run.
+        beta_jwt = issue_jwt(
+            subject="analyst@beta.example",
+            tenant_id="beta-corp",
+            role="user",
+            secret=TEST_JWT_SECRET,
+        )
+        beta_res = await client.post(
+            "/research",
+            headers={**_bearer(beta_jwt), "X-Request-ID": "run-beta-only"},
+            json={"query": "Check internal documents on Project Horizon"},
+        )
+        assert beta_res.status_code == 200
+
+        # ACME lists ONLY ACME's 2 runs (paginated and searchable), never Beta's.
+        acme_list = await client.get("/runs?limit=1&offset=0", headers=_bearer(ACME_API_KEY))
+        assert acme_list.status_code == 200
+        acme_page = acme_list.json()
+        assert acme_page["total"] == 2
+        assert len(acme_page["items"]) == 1
+        assert all(item["tenant_id"] == "acme" for item in acme_page["items"])
+
+        acme_search = await client.get("/runs?search=onboarding", headers=_bearer(ACME_API_KEY))
+        assert [item["run_id"] for item in acme_search.json()["items"]] == ["run-acme-sse"]
+
+        # ACME cannot request beta-corp runs via query param (403) or direct ID (404).
+        cross_list = await client.get("/runs?tenant_id=beta-corp", headers=_bearer(ACME_API_KEY))
+        assert cross_list.status_code == 403
+        assert (
+            await client.get("/runs/run-beta-only", headers=_bearer(ACME_API_KEY))
+        ).status_code == 404
+        assert (
+            await client.get("/runs/run-beta-only/audit", headers=_bearer(ACME_API_KEY))
+        ).status_code == 404
+        assert (
+            await client.get("/runs/run-beta-only/export?format=md", headers=_bearer(ACME_API_KEY))
+        ).status_code == 404
+        assert (
+            await client.delete("/runs/run-beta-only", headers=_bearer(ACME_API_KEY))
+        ).status_code == 404
+
+        # Admin lists all 3 runs across tenants and can filter by tenant_id.
+        admin_all = await client.get("/runs", headers=_bearer(ADMIN_API_KEY))
+        assert admin_all.status_code == 200
+        assert admin_all.json()["total"] == 3
+        admin_beta = await client.get("/runs?tenant_id=beta-corp", headers=_bearer(ADMIN_API_KEY))
+        assert [item["run_id"] for item in admin_beta.json()["items"]] == ["run-beta-only"]
+
+        # Detail & audit trail endpoints return persisted artifacts.
+        detail = await client.get("/runs/run-acme-sync", headers=_bearer(ACME_API_KEY))
+        assert detail.status_code == 200
+        assert detail.json()["run_id"] == "run-acme-sync"
+        assert detail.json()["tenant_id"] == "acme"
+        assert detail.json()["markdown"]
+
+        audit = await client.get("/runs/run-acme-sync/audit", headers=_bearer(ACME_API_KEY))
+        assert audit.status_code == 200
+        assert audit.json()["audit_trail"][0]["event_type"] == "run_started"
+        assert audit.json()["audit_trail"][-1]["event_type"] == "run_completed"
+
+        # Export endpoints return md, json, and valid PDF bytes; invalid format -> 422.
+        md_export = await client.get(
+            "/runs/run-acme-sync/export?format=md",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert md_export.status_code == 200
+        assert "text/markdown" in md_export.headers["content-type"]
+        assert "# Research Report:" in md_export.text
+
+        json_export = await client.get(
+            "/runs/run-acme-sync/export?format=json",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert json_export.status_code == 200
+        assert json_export.json()["run_id"] == "run-acme-sync"
+
+        pdf_export = await client.get(
+            "/runs/run-acme-sync/export?format=pdf",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert pdf_export.status_code == 200
+        assert pdf_export.headers["content-type"] == "application/pdf"
+        assert pdf_export.content.startswith(b"%PDF-1.4\n")
+        assert b"%%EOF" in pdf_export.content
+
+        bad_fmt = await client.get(
+            "/runs/run-acme-sync/export?format=xml",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert bad_fmt.status_code == 422
+
+        # Delete removes the run and subsequent GET returns 404.
+        deleted = await client.delete("/runs/run-acme-sync", headers=_bearer(ACME_API_KEY))
+        assert deleted.status_code == 200
+        assert deleted.json() == {"deleted": True, "run_id": "run-acme-sync"}
+        assert (
+            await client.get("/runs/run-acme-sync", headers=_bearer(ACME_API_KEY))
+        ).status_code == 404
+
+    store.close()
+
+
+async def test_lifespan_startup_purges_expired_runs_by_retention_days() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from enterprise_research_agent.graph import run_research
+
+    store = SQLiteRunStore()
+    old_result = await run_research(
+        "Compara ventas de 2025",
+        tenant_id="acme",
+        run_id="expired-run-1",
+    )
+    fresh_result = await run_research(
+        "Compara ventas de 2025",
+        tenant_id="acme",
+        run_id="fresh-run-1",
+    )
+    now = datetime.now(UTC)
+    store.save_run(old_result, tenant_id="acme", created_at=now - timedelta(days=40))
+    store.save_run(fresh_result, tenant_id="acme", created_at=now - timedelta(days=2))
+
+    application = create_app(
+        settings=_auth_settings(run_retention_days=14),
+        run_store=store,
+    )
+    async with application.router.lifespan_context(application):
+        assert store.get_run("expired-run-1", tenant_id="acme") is None
+        assert store.get_run("fresh-run-1", tenant_id="acme") is not None
+
+    store.close()

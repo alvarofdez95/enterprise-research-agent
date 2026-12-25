@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from langgraph.graph.state import CompiledStateGraph
@@ -35,10 +35,14 @@ from enterprise_research_agent.api.schemas import (
     AdminConfigResponse,
     GraphStructureResponse,
     HealthResponse,
+    PaginatedRunsResponse,
     ReadinessCheck,
     ReadinessResponse,
     ResearchRequest,
     ResearchResponse,
+    RunAuditResponse,
+    RunDeleteResponse,
+    RunDetailResponse,
 )
 from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.graph.builder import (
@@ -55,6 +59,12 @@ from enterprise_research_agent.schemas.research import ToolName
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.security.mcp_policy import MCPPolicyViolation
 from enterprise_research_agent.security.sql_guard import SQLPolicyViolation
+from enterprise_research_agent.storage.runs import (
+    ExportFormat,
+    RunStore,
+    create_run_store,
+    render_run_pdf,
+)
 from enterprise_research_agent.tools.mcp import MCPResearchTool
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.rag import RAGResearchTool
@@ -92,7 +102,9 @@ class _AppRuntime:
     rate_limiter: TenantRateLimiter
     graph: CompiledStateGraph[ResearchState, None, Any, Any]
     graph_topology: GraphStructureResponse
+    run_store: RunStore
     owns_tools: bool
+    owns_run_store: bool
 
 
 def _compute_graph_topology(
@@ -241,6 +253,7 @@ def create_app(
     budget_guard: BudgetGuard | None = None,
     auth_service: AuthService | None = None,
     rate_limiter: TenantRateLimiter | None = None,
+    run_store: RunStore | None = None,
 ) -> FastAPI:
     """Create the FastAPI application without eagerly loading environment secrets at import time."""
     init_lock = asyncio.Lock()
@@ -273,6 +286,10 @@ def create_app(
                 max_requests=active_settings.rate_limit_requests_per_window,
                 window_seconds=active_settings.rate_limit_window_seconds,
             )
+            owns_run_store = run_store is None
+            active_run_store = (
+                run_store if run_store is not None else create_run_store(active_settings)
+            )
             compiled_graph = build_research_graph(
                 llm=active_llm,
                 tools=active_tools,
@@ -290,7 +307,9 @@ def create_app(
                 rate_limiter=active_limiter,
                 graph=compiled_graph,
                 graph_topology=_compute_graph_topology(compiled_graph),
+                run_store=active_run_store,
                 owns_tools=owns_tools,
+                owns_run_store=owns_run_store,
             )
             application.state.runtime = runtime
             application.state.settings = active_settings
@@ -300,6 +319,7 @@ def create_app(
             application.state.auth_service = active_auth
             application.state.rate_limiter = active_limiter
             application.state.graph = compiled_graph
+            application.state.run_store = active_run_store
             return runtime
 
     async def _check_pgvector_populated(runtime: _AppRuntime) -> None:
@@ -338,15 +358,47 @@ def create_app(
                 },
             )
 
+    async def _purge_expired_runs_on_startup(runtime: _AppRuntime) -> None:
+        try:
+            purged = runtime.run_store.purge_expired(
+                retention_days=runtime.settings.run_retention_days
+            )
+        except Exception as exc:
+            emit_audit_event(
+                run_id="startup",
+                event_type="runs_purged",
+                node="api_startup",
+                status="warning",
+                details={
+                    "retention_days": runtime.settings.run_retention_days,
+                    "error": str(exc),
+                },
+            )
+            return
+        if purged > 0:
+            emit_audit_event(
+                run_id="startup",
+                event_type="runs_purged",
+                node="api_startup",
+                status="ok",
+                details={
+                    "retention_days": runtime.settings.run_retention_days,
+                    "purged_count": purged,
+                },
+            )
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         runtime = await _ensure_runtime(application)
         await _check_pgvector_populated(runtime)
+        await _purge_expired_runs_on_startup(runtime)
         try:
             yield
         finally:
             if runtime.owns_tools:
                 close_tool_registry(runtime.tools)
+            if runtime.owns_run_store:
+                runtime.run_store.close()
             for attr in (
                 "runtime",
                 "settings",
@@ -356,6 +408,7 @@ def create_app(
                 "auth_service",
                 "rate_limiter",
                 "graph",
+                "run_store",
             ):
                 if hasattr(application.state, attr):
                     delattr(application.state, attr)
@@ -619,6 +672,7 @@ def create_app(
             graph=runtime.graph,
             run_id=run_id,
         )
+        runtime.run_store.save_run(result, tenant_id=effective_tenant_id)
 
         return ResearchResponse(
             run_id=result.run_id,
@@ -660,6 +714,9 @@ def create_app(
                 run_id=run_id,
                 include_markdown=payload.include_markdown,
                 include_audit_trail=payload.include_audit_trail,
+                on_complete=lambda res: runtime.run_store.save_run(
+                    res, tenant_id=effective_tenant_id
+                ),
             ):
                 yield event.to_sse()
 
@@ -672,6 +729,193 @@ def create_app(
             _sse_body(),
             media_type="text/event-stream",
             headers=sse_headers,
+        )
+
+    def _run_scope_for_principal(
+        principal: AuthPrincipal,
+        requested_tenant_id: str | None,
+        run_id: str,
+    ) -> tuple[str | None, bool]:
+        if principal.role == "admin":
+            return requested_tenant_id, True
+        if requested_tenant_id is not None and requested_tenant_id != principal.tenant_id:
+            emit_audit_event(
+                run_id=run_id,
+                event_type="auth_denied",
+                node="api_auth",
+                tenant_id=principal.tenant_id,
+                status="warning",
+                details={
+                    "subject": principal.subject,
+                    "role": principal.role,
+                    "requested_tenant_id": requested_tenant_id,
+                    "reason": "Cross-tenant run history access is forbidden.",
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-tenant run history access is forbidden for non-admin credentials.",
+            )
+        return principal.tenant_id, False
+
+    @application.get("/runs", response_model=PaginatedRunsResponse, tags=["runs"])
+    async def list_runs(
+        request: Request,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        search: Annotated[str | None, Query(max_length=200)] = None,
+        tenant_id: Annotated[str | None, Query(max_length=128)] = None,
+    ) -> PaginatedRunsResponse:
+        runtime = await _ensure_runtime(application)
+        scoped_tenant, include_all = _run_scope_for_principal(
+            principal,
+            tenant_id,
+            _request_run_id(request),
+        )
+        page = runtime.run_store.list_runs(
+            tenant_id=scoped_tenant,
+            include_all_tenants=include_all,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return PaginatedRunsResponse(
+            items=page.items,
+            total=page.total,
+            limit=page.limit,
+            offset=page.offset,
+        )
+
+    @application.get("/runs/{run_id}", response_model=RunDetailResponse, tags=["runs"])
+    async def get_run_detail(
+        run_id: str,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> RunDetailResponse:
+        runtime = await _ensure_runtime(application)
+        include_all = principal.role == "admin"
+        record = runtime.run_store.get_run(
+            run_id,
+            tenant_id=None if include_all else principal.tenant_id,
+            include_all_tenants=include_all,
+        )
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run '{run_id}' not found.",
+            )
+        res = record.result
+        return RunDetailResponse(
+            run_id=record.run_id,
+            tenant_id=record.tenant_id,
+            status=record.status,
+            created_at=record.created_at,
+            query=res.query,
+            plan=res.plan,
+            evidence=res.evidence,
+            report=res.report,
+            citation_validation=res.citation_validation,
+            total_tokens=res.total_tokens,
+            steps_executed=res.steps_executed,
+            tool_calls_executed=res.tool_calls_executed,
+            total_duration_ms=res.total_duration_ms,
+            errors=res.errors,
+            markdown=res.to_markdown(),
+            audit_trail=res.audit_trail,
+        )
+
+    @application.delete("/runs/{run_id}", response_model=RunDeleteResponse, tags=["runs"])
+    async def delete_run_record(
+        request: Request,
+        run_id: str,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> RunDeleteResponse:
+        runtime = await _ensure_runtime(application)
+        include_all = principal.role == "admin"
+        deleted = runtime.run_store.delete_run(
+            run_id,
+            tenant_id=None if include_all else principal.tenant_id,
+            include_all_tenants=include_all,
+        )
+        if not deleted:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run '{run_id}' not found.",
+            )
+        emit_audit_event(
+            run_id=_request_run_id(request),
+            event_type="run_deleted",
+            node="api_runs",
+            tenant_id=principal.tenant_id,
+            status="ok",
+            details={"deleted_run_id": run_id, "subject": principal.subject},
+        )
+        return RunDeleteResponse(deleted=True, run_id=run_id)
+
+    @application.get("/runs/{run_id}/audit", response_model=RunAuditResponse, tags=["runs"])
+    async def get_run_audit(
+        run_id: str,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> RunAuditResponse:
+        runtime = await _ensure_runtime(application)
+        include_all = principal.role == "admin"
+        record = runtime.run_store.get_run(
+            run_id,
+            tenant_id=None if include_all else principal.tenant_id,
+            include_all_tenants=include_all,
+        )
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run '{run_id}' not found.",
+            )
+        return RunAuditResponse(
+            run_id=record.run_id,
+            tenant_id=record.tenant_id,
+            audit_trail=record.result.audit_trail,
+        )
+
+    @application.get("/runs/{run_id}/export", tags=["runs"])
+    async def export_run(
+        run_id: str,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+        format: ExportFormat = "md",
+    ) -> Response:
+        runtime = await _ensure_runtime(application)
+        include_all = principal.role == "admin"
+        record = runtime.run_store.get_run(
+            run_id,
+            tenant_id=None if include_all else principal.tenant_id,
+            include_all_tenants=include_all,
+        )
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Run '{run_id}' not found.",
+            )
+
+        safe_id = "".join(ch for ch in record.run_id if ch.isalnum() or ch in "._-") or "run"
+        if format == "md":
+            return Response(
+                content=record.result.to_markdown(),
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="research-run-{safe_id}.md"'
+                },
+            )
+        if format == "json":
+            return Response(
+                content=record.model_dump_json(indent=2),
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="research-run-{safe_id}.json"'
+                },
+            )
+        pdf_bytes = render_run_pdf(record)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="research-run-{safe_id}.pdf"'},
         )
 
     return application

@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     tool_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     web_search_results: int = Field(default=5, ge=1, le=20)
     rag_top_k: int = Field(default=5, ge=1, le=20)
+    run_retention_days: int = Field(default=30, ge=1, le=3_650)
+    run_store_sqlite_path: str | None = None
 
     @field_validator(
         "llm_base_url",
@@ -81,6 +83,7 @@ class Settings(BaseSettings):
         "api_auth_keys",
         "api_key_hash_pepper",
         "api_jwt_secret",
+        "run_store_sqlite_path",
         mode="before",
     )
     @classmethod
@@ -173,6 +176,8 @@ class Settings(BaseSettings):
             "tool_timeout_seconds": self.tool_timeout_seconds,
             "rag_top_k": self.rag_top_k,
             "web_search_results": self.web_search_results,
+            "run_retention_days": self.run_retention_days,
+            "run_store_backend": "postgres" if self.database_url is not None else "sqlite",
             "cors_allowed_origins": list(self.cors_allowed_origins),
             "rate_limit_requests_per_window": self.rate_limit_requests_per_window,
             "rate_limit_window_seconds": self.rate_limit_window_seconds,
