@@ -41,7 +41,7 @@ jobs:
         run: uv run pytest --cov=enterprise_research_agent --cov-report=term-missing --cov-fail-under=90
 
       - name: Run evaluation regression gate
-        run: uv run enterprise-research-eval --fail-under-routing 0.95 --require-strict-security
+        run: uv run enterprise-research-eval --fail-under-routing 0.95 --fail-under-rag-recall 0.95 --require-strict-security
 
   dependency-audit:
     runs-on: ubuntu-latest

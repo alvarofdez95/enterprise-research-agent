@@ -1,0 +1,109 @@
+name: Live Evaluation Benchmark
+
+on:
+  schedule:
+    # Weekly non-blocking live benchmark (Mondays at 06:00 UTC)
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Live LLM provider (anthropic or openai)"
+        required: false
+        default: "anthropic"
+        type: choice
+        options:
+          - anthropic
+          - openai
+      model:
+        description: "Model override (leave blank for default)"
+        required: false
+        default: ""
+        type: string
+      enable_judge:
+        description: "Run LLM groundedness judge (--judge)"
+        required: false
+        default: true
+        type: boolean
+      max_cases:
+        description: "Optional cap on number of cases (0 = full suite)"
+        required: false
+        default: "0"
+        type: string
+
+jobs:
+  live-eval:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check live provider credentials
+        id: creds
+        env:
+          INPUT_PROVIDER: ${{ inputs.provider || 'anthropic' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ "$INPUT_PROVIDER" = "anthropic" ] && [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "provider=anthropic" >> "$GITHUB_OUTPUT"
+          elif [ "$INPUT_PROVIDER" = "openai" ] && [ -n "$OPENAI_API_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "provider=openai" >> "$GITHUB_OUTPUT"
+          elif [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "provider=anthropic" >> "$GITHUB_OUTPUT"
+          elif [ -n "$OPENAI_API_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "provider=openai" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "No live LLM secret (ANTHROPIC_API_KEY / OPENAI_API_KEY) configured; skipping live eval."
+          fi
+
+      - name: Install uv
+        if: steps.creds.outputs.ready == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.15"
+          enable-cache: true
+
+      - name: Set up Python
+        if: steps.creds.outputs.ready == 'true'
+        run: uv python install 3.12
+
+      - name: Install provider extras
+        if: steps.creds.outputs.ready == 'true'
+        run: uv sync --locked --extra all-llms
+
+      - name: Run live evaluation benchmark
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          LLM_PROVIDER: ${{ steps.creds.outputs.provider }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MODEL_OVERRIDE: ${{ inputs.model || '' }}
+          ENABLE_JUDGE: ${{ inputs.enable_judge || 'true' }}
+          MAX_CASES: ${{ inputs.max_cases || '0' }}
+        run: |
+          ARGS="--live --output-dir eval-reports"
+          if [ -n "$MODEL_OVERRIDE" ]; then
+            ARGS="$ARGS --model $MODEL_OVERRIDE"
+          fi
+          if [ "$ENABLE_JUDGE" = "true" ]; then
+            ARGS="$ARGS --judge"
+          fi
+          if [ "$MAX_CASES" != "0" ] && [ -n "$MAX_CASES" ]; then
+            ARGS="$ARGS --max-cases $MAX_CASES"
+          fi
+          uv run enterprise-research-eval $ARGS
+          cat eval-reports/eval_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload historical evaluation reports
+        if: steps.creds.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-report-${{ github.run_number }}
+          path: eval-reports/
+          retention-days: 90
