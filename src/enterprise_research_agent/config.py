@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from enterprise_research_agent.security.budget_guard import MIN_SEQUENTIAL_STEPS
+
 LLMProvider = Literal["mock", "anthropic", "openai", "ollama"]
 WebSearchProvider = Literal["stub", "brave", "tavily"]
 RetrieverBackend = Literal["memory", "pgvector"]
@@ -144,6 +146,13 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Wildcard '*' in CORS_ALLOWED_ORIGINS cannot be combined with "
                 "CORS_ALLOW_CREDENTIALS=true."
+            )
+        if self.max_agent_steps < MIN_SEQUENTIAL_STEPS:
+            raise ValueError(
+                f"MAX_AGENT_STEPS must be at least {MIN_SEQUENTIAL_STEPS} to execute the "
+                "sequential research stages (router, fuse_evidence, synthesize, "
+                "validate_citations); parallel tool calls are bounded separately by "
+                "MAX_TOOLS_PER_QUERY."
             )
         return self
 

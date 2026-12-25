@@ -18,11 +18,18 @@ from enterprise_research_agent.security import BudgetExceededError, BudgetGuard
 
 
 def test_budget_guard_enforces_step_and_token_ceilings() -> None:
-    guard = BudgetGuard(max_steps=5, max_tokens=500)
+    guard = BudgetGuard(max_steps=5, max_tokens=500, max_tool_calls=6)
     guard.check_steps(4, upcoming_steps=1)
+    guard.check_tool_calls(0, upcoming_tool_calls=6)
 
     with pytest.raises(BudgetExceededError, match="step budget"):
         guard.check_steps(5, upcoming_steps=1)
+
+    with pytest.raises(BudgetExceededError, match="Tool call budget"):
+        guard.check_tool_calls(4, upcoming_tool_calls=3)
+
+    unbounded_tools = BudgetGuard(max_steps=4, max_tokens=500)
+    unbounded_tools.check_tool_calls(0, upcoming_tool_calls=10)
 
     assert guard.check_tokens([LLMUsage(input_tokens=200, output_tokens=150)]) == 350
 
@@ -38,6 +45,8 @@ def test_budget_guard_enforces_step_and_token_ceilings() -> None:
         BudgetGuard(max_steps=0)
     with pytest.raises(ValueError):
         BudgetGuard(max_tokens=0)
+    with pytest.raises(ValueError):
+        BudgetGuard(max_tool_calls=0)
 
 
 def test_audit_redaction_preserves_token_metrics_and_masks_secrets() -> None:

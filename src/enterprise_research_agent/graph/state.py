@@ -37,4 +37,5 @@ class ResearchState(TypedDict):
     usage: Annotated[list[LLMUsage], operator.add]
     errors: Annotated[list[str], operator.add]
     steps_executed: Annotated[int, operator.add]
+    tool_calls_executed: Annotated[int, operator.add]
     audit_trail: Annotated[list[AuditEvent], operator.add]

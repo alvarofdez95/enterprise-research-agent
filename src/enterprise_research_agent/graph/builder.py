@@ -49,6 +49,7 @@ class ResearchRunResult(BaseModel):
     usage: list[LLMUsage] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     steps_executed: int = Field(default=0, ge=0)
+    tool_calls_executed: int = Field(default=0, ge=0)
     total_duration_ms: float = Field(default=0.0, ge=0.0)
     audit_trail: list[AuditEvent] = Field(default_factory=list)
 
@@ -96,6 +97,10 @@ def build_research_graph(
                 reasoning=plan.reasoning,
             )
 
+        guard.check_tool_calls(
+            state["tool_calls_executed"],
+            upcoming_tool_calls=len(plan.tools),
+        )
         guard.check_tokens([*state["usage"], result.usage])
         event = emit_audit_event(
             run_id=state["run_id"],
@@ -153,7 +158,7 @@ def build_research_graph(
             )
             return {
                 "errors": [message],
-                "steps_executed": 1,
+                "tool_calls_executed": 1,
                 "audit_trail": [event],
             }
 
@@ -173,7 +178,7 @@ def build_research_graph(
             )
             return {
                 "errors": [message],
-                "steps_executed": 1,
+                "tool_calls_executed": 1,
                 "audit_trail": [event],
             }
         except Exception as exc:
@@ -189,7 +194,7 @@ def build_research_graph(
             )
             return {
                 "errors": [message],
-                "steps_executed": 1,
+                "tool_calls_executed": 1,
                 "audit_trail": [event],
             }
 
@@ -203,7 +208,7 @@ def build_research_graph(
         )
         return {
             "raw_evidence": items,
-            "steps_executed": 1,
+            "tool_calls_executed": 1,
             "audit_trail": [event],
         }
 
@@ -329,6 +334,7 @@ async def run_research(
     active_guard = budget_guard or BudgetGuard(
         max_steps=active_settings.max_agent_steps,
         max_tokens=active_settings.max_tokens_budget,
+        max_tool_calls=active_settings.max_tools_per_query,
     )
 
     owns_tools = graph is None and tools is None
@@ -358,6 +364,7 @@ async def run_research(
             "llm_provider": active_llm.provider,
             "llm_model": active_llm.model,
             "max_steps": active_guard.max_steps,
+            "max_tool_calls": active_guard.max_tool_calls,
             "max_tokens": active_guard.max_tokens,
         },
     )
@@ -374,6 +381,7 @@ async def run_research(
         "usage": [],
         "errors": [],
         "steps_executed": 0,
+        "tool_calls_executed": 0,
         "audit_trail": [start_event],
     }
 
@@ -410,6 +418,7 @@ async def run_research(
         status="ok" if validation.is_valid and not final_state["errors"] else "warning",
         details={
             "steps_executed": final_state["steps_executed"],
+            "tool_calls_executed": final_state["tool_calls_executed"],
             "total_tokens": sum(u.total_tokens for u in final_state["usage"]),
             "error_count": len(final_state["errors"]),
         },
@@ -425,6 +434,7 @@ async def run_research(
         usage=final_state["usage"],
         errors=final_state["errors"],
         steps_executed=final_state["steps_executed"],
+        tool_calls_executed=final_state["tool_calls_executed"],
         total_duration_ms=total_duration_ms,
         audit_trail=[*final_state["audit_trail"], end_event],
     )

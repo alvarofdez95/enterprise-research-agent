@@ -29,6 +29,7 @@ ENV_KEYS = (
     "MAX_REQUEST_BODY_BYTES",
     "MCP_SERVER_URL",
     "MAX_AGENT_STEPS",
+    "MAX_TOOLS_PER_QUERY",
     "MAX_TOKENS_BUDGET",
 )
 
@@ -140,6 +141,9 @@ def test_operational_guardrail_bounds() -> None:
     with pytest.raises(ValidationError):
         Settings(max_agent_steps=0)
 
+    with pytest.raises(ValidationError, match="MAX_AGENT_STEPS must be at least 4"):
+        Settings(max_agent_steps=3)
+
     with pytest.raises(ValidationError):
         Settings(max_tokens_budget=100)
 
@@ -148,6 +152,21 @@ def test_operational_guardrail_bounds() -> None:
 
     with pytest.raises(ValidationError):
         Settings(max_request_body_bytes=64)
+
+
+def test_max_tools_per_query_six_is_valid_without_raising_max_agent_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_TOOLS_PER_QUERY", "6")
+
+    settings = Settings()
+
+    assert settings.max_tools_per_query == 6
+    assert settings.max_agent_steps == 8
+
+    tight = Settings(max_tools_per_query=6, max_agent_steps=4)
+    assert tight.max_tools_per_query == 6
+    assert tight.max_agent_steps == 4
 
 
 def test_cors_origins_parsing_and_wildcard_credential_guard(

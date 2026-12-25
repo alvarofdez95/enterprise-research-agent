@@ -14,7 +14,15 @@ from enterprise_research_agent.config import get_settings
 def clean_cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Isolate CLI tests from local .env files and cached settings."""
     monkeypatch.chdir(tmp_path)
-    for key in ("LLM_PROVIDER", "ANTHROPIC_API_KEY", "WEB_SEARCH_PROVIDER", "RETRIEVER_BACKEND"):
+    for key in (
+        "LLM_PROVIDER",
+        "ANTHROPIC_API_KEY",
+        "WEB_SEARCH_PROVIDER",
+        "RETRIEVER_BACKEND",
+        "MAX_AGENT_STEPS",
+        "MAX_TOOLS_PER_QUERY",
+        "MAX_TOKENS_BUDGET",
+    ):
         monkeypatch.delenv(key, raising=False)
     get_settings.cache_clear()
 
@@ -91,10 +99,24 @@ def test_cli_returns_exit_code_2_when_budget_exceeded(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("MAX_AGENT_STEPS", "2")
+    monkeypatch.setenv("MAX_TOKENS_BUDGET", "500")
     get_settings.cache_clear()
 
-    exit_code = main(["Compara ventas con documentos internos", "--audit-logs"])
+    long_query = "Compara ventas con documentos internos " + ("analisis " * 220)
+    exit_code = main([long_query, "--audit-logs"])
     out = capsys.readouterr().out
     assert exit_code == 2
     assert "Budget exceeded" in out
+
+
+def test_cli_returns_exit_code_1_when_max_agent_steps_below_pipeline_minimum(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("MAX_AGENT_STEPS", "2")
+    get_settings.cache_clear()
+
+    exit_code = main(["Compara ventas con documentos internos"])
+    out = capsys.readouterr().out
+    assert exit_code == 1
+    assert "MAX_AGENT_STEPS" in out

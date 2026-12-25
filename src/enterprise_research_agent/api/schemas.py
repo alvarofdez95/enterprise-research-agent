@@ -44,6 +44,7 @@ class ResearchResponse(BaseModel):
     citation_validation: CitationValidationResult
     total_tokens: int
     steps_executed: int
+    tool_calls_executed: int = 0
     total_duration_ms: float
     errors: list[str] = Field(default_factory=list)
     markdown: str | None = None
