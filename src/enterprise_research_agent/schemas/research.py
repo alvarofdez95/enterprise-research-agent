@@ -129,6 +129,12 @@ class ResearchReport(BaseModel):
         self.cited_evidence_ids = merged
         return self
 
+    def with_canonical_ai_notice(self) -> "ResearchReport":
+        """Return a report with the canonical EU AI Act Art. 50 notice enforced."""
+        if self.generated_by_ai_notice == DEFAULT_AI_TRANSPARENCY_NOTICE:
+            return self
+        return self.model_copy(update={"generated_by_ai_notice": DEFAULT_AI_TRANSPARENCY_NOTICE})
+
     def to_markdown(self, evidence_map: dict[str, Evidence] | None = None) -> str:
         """Render the structured report as traceable Markdown."""
         lines: list[str] = [
