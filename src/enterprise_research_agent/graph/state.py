@@ -38,4 +38,5 @@ class ResearchState(TypedDict):
     errors: Annotated[list[str], operator.add]
     steps_executed: Annotated[int, operator.add]
     tool_calls_executed: Annotated[int, operator.add]
+    repair_attempts: int
     audit_trail: Annotated[list[AuditEvent], operator.add]

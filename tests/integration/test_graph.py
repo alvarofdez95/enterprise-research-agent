@@ -414,3 +414,147 @@ async def test_graph_invalidates_unknown_inline_citations_in_analysis() -> None:
         and "analysis" in issue.message
         for issue in result.citation_validation.issues
     )
+
+
+async def test_graph_repairs_invalid_citations_once_and_audits_report_repaired() -> None:
+    bad_first = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Summary citing fabricated [E99].",
+        key_findings=[Citation(evidence_id="E99", claim="Fabricated claim.")],
+        analysis="Unverified analysis referencing [E99].",
+    )
+    fixed_second = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Grounded summary based on [E1].",
+        key_findings=[Citation(evidence_id="E1", claim="Revenue grew in North.")],
+        analysis="Confirmed directly by SQL evidence [E1].",
+        generated_by_ai_notice="Tampered notice during repair",
+    )
+    seen_prompts: list[str] = []
+    seen_max_tokens: list[int] = []
+
+    class _RepairingLLM(MockLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self._report_calls = 0
+
+        async def generate_structured[TModel: BaseModel](
+            self,
+            messages: Sequence[LLMMessage],
+            schema: type[TModel],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+        ) -> StructuredResult[TModel]:
+            if schema is ResearchReport:
+                self._report_calls += 1
+                seen_prompts.append(messages[-1].content)
+                seen_max_tokens.append(max_tokens)
+                chosen = bad_first if self._report_calls == 1 else fixed_second
+                usage = (
+                    await super().generate_structured(
+                        messages,
+                        schema,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                ).usage
+                return StructuredResult(parsed=schema.model_validate(chosen), usage=usage)
+            return await super().generate_structured(
+                messages,
+                schema,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+    result = await run_research(
+        "Compara ventas de 2025",
+        llm=_RepairingLLM(),
+        tools=create_stub_tool_registry(),
+        settings=Settings(synthesis_max_tokens=5120),
+    )
+
+    assert len(seen_prompts) == 2
+    assert "unknown_evidence_id" in seen_prompts[1]
+    assert "E99" in seen_prompts[1]
+    assert seen_max_tokens == [5120, 5120]
+
+    assert result.citation_validation.is_valid is True
+    assert result.repair_attempts == 1
+    assert result.steps_executed == 6  # router, fuse, synthesize, validate, repair, validate
+    assert len(result.usage) == 3  # router + synthesize + repair_report
+    assert result.report.generated_by_ai_notice == DEFAULT_AI_TRANSPARENCY_NOTICE
+
+    repaired_events = [ev for ev in result.audit_trail if ev.event_type == "report_repaired"]
+    assert len(repaired_events) == 1
+    assert repaired_events[0].node == "repair_report"
+    assert repaired_events[0].details.get("attempt") == 1
+    assert repaired_events[0].details.get("notice_overridden") is True
+    assert result.audit_trail[-1].event_type == "run_completed"
+    assert result.audit_trail[-1].status == "ok"
+    assert result.audit_trail[-1].details.get("repair_attempts") == 1
+
+
+async def test_graph_stops_after_max_repair_attempts_and_marks_warning() -> None:
+    always_bad = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Always cites fabricated [E99].",
+        key_findings=[Citation(evidence_id="E99", claim="Still fabricated.")],
+        analysis="Still citing [E99].",
+    )
+    report_calls = 0
+
+    class _AlwaysInvalidLLM(MockLLM):
+        async def generate_structured[TModel: BaseModel](
+            self,
+            messages: Sequence[LLMMessage],
+            schema: type[TModel],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+        ) -> StructuredResult[TModel]:
+            nonlocal report_calls
+            if schema is ResearchReport:
+                report_calls += 1
+                base = await super().generate_structured(
+                    messages,
+                    schema,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                return StructuredResult(
+                    parsed=schema.model_validate(always_bad),
+                    usage=base.usage,
+                )
+            return await super().generate_structured(
+                messages,
+                schema,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+    result = await run_research(
+        "Compara ventas de 2025",
+        llm=_AlwaysInvalidLLM(),
+        tools=create_stub_tool_registry(),
+    )
+
+    assert report_calls == 2  # 1 initial synthesis + 1 capped repair attempt
+    assert result.repair_attempts == 1
+    assert result.citation_validation.is_valid is False
+    assert any(
+        issue.code == "unknown_evidence_id" and issue.evidence_id == "E99"
+        for issue in result.citation_validation.issues
+    )
+    assert sum(1 for ev in result.audit_trail if ev.event_type == "report_repaired") == 1
+    assert result.audit_trail[-1].event_type == "run_completed"
+    assert result.audit_trail[-1].status == "warning"
+
+    # Repair step itself is still enforced against BudgetGuard step limits.
+    with pytest.raises(BudgetExceededError, match="step budget"):
+        await run_research(
+            "Compara ventas de 2025",
+            llm=_AlwaysInvalidLLM(),
+            tools=create_stub_tool_registry(),
+            budget_guard=BudgetGuard(max_steps=4, max_tokens=16_000),
+        )

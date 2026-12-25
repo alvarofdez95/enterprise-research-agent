@@ -16,6 +16,7 @@ AuditEventType = Literal[
     "tool_failed",
     "evidence_fused",
     "report_synthesized",
+    "report_repaired",
     "citations_validated",
     "budget_exceeded",
     "run_completed",

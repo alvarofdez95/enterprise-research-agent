@@ -17,6 +17,7 @@ from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
 from enterprise_research_agent.observability.audit import AuditEvent, emit_audit_event
 from enterprise_research_agent.prompts.research import (
+    build_repair_messages,
     build_router_messages,
     build_synthesis_messages,
 )
@@ -37,6 +38,8 @@ from enterprise_research_agent.services.evidence import fuse_evidence
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
 
+MAX_REPAIR_ATTEMPTS = 1
+
 
 class ResearchRunResult(BaseModel):
     """Typed result returned after executing the full research graph."""
@@ -51,6 +54,7 @@ class ResearchRunResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
     steps_executed: int = Field(default=0, ge=0)
     tool_calls_executed: int = Field(default=0, ge=0)
+    repair_attempts: int = Field(default=0, ge=0)
     total_duration_ms: float = Field(default=0.0, ge=0.0)
     audit_trail: list[AuditEvent] = Field(default_factory=list)
 
@@ -73,8 +77,11 @@ def build_research_graph(
     budget_guard: BudgetGuard | None = None,
     tool_timeout_seconds: float = 15.0,
     synthesis_max_tokens: int = 4096,
+    max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
 ) -> CompiledStateGraph[ResearchState, None, Any, Any]:
     """Compile the multi-source research StateGraph with parallel tool fan-out and guardrails."""
+    if max_repair_attempts < 0:
+        raise ValueError("max_repair_attempts must be non-negative.")
     guard = budget_guard or BudgetGuard()
 
     async def router_node(state: ResearchState) -> dict[str, Any]:
@@ -293,11 +300,74 @@ def build_research_graph(
                 "is_valid": validation.is_valid,
                 "valid_cited_count": len(validation.valid_cited_ids),
                 "issue_count": len(validation.issues),
+                "repair_attempt": state["repair_attempts"],
             },
         )
         return {
             "citation_validation": validation,
             "steps_executed": 1,
+            "audit_trail": [event],
+        }
+
+    def route_after_validation(state: ResearchState) -> str:
+        validation = state["citation_validation"]
+        if (
+            validation is not None
+            and not validation.is_valid
+            and state["repair_attempts"] < max_repair_attempts
+        ):
+            return "repair_report"
+        return END
+
+    async def repair_report_node(state: ResearchState) -> dict[str, Any]:
+        started = time.perf_counter()
+        guard.check_steps(state["steps_executed"], upcoming_steps=1)
+
+        previous_report = state["report"]
+        previous_validation = state["citation_validation"]
+        if previous_report is None or previous_validation is None:
+            raise RuntimeError("Report and citation validation are required before repair.")
+
+        attempt = state["repair_attempts"] + 1
+        messages = build_repair_messages(
+            state["query"],
+            state["fused_evidence"],
+            previous_report,
+            previous_validation.issues,
+            errors=state["errors"],
+        )
+        result = await llm.generate_structured(
+            messages,
+            ResearchReport,
+            max_tokens=synthesis_max_tokens,
+        )
+        raw_report = result.parsed
+        notice_overridden = raw_report.generated_by_ai_notice != DEFAULT_AI_TRANSPARENCY_NOTICE
+        enforced_report = raw_report.with_canonical_ai_notice()
+
+        total_tokens = guard.check_tokens([*state["usage"], result.usage])
+        event = emit_audit_event(
+            run_id=state["run_id"],
+            event_type="report_repaired",
+            node="repair_report",
+            tenant_id=state["tenant_id"],
+            duration_ms=(time.perf_counter() - started) * 1000.0,
+            status="warning" if notice_overridden else "ok",
+            details={
+                "attempt": attempt,
+                "previous_issue_count": len(previous_validation.issues),
+                "cited_count": len(enforced_report.cited_evidence_ids),
+                "notice_overridden": notice_overridden,
+                "total_tokens": total_tokens,
+                "provider": result.usage.provider,
+                "model": result.usage.model,
+            },
+        )
+        return {
+            "report": enforced_report,
+            "usage": [result.usage],
+            "steps_executed": 1,
+            "repair_attempts": attempt,
             "audit_trail": [event],
         }
 
@@ -309,6 +379,7 @@ def build_research_graph(
     builder.add_node("fuse_evidence", fuse_evidence_node)
     builder.add_node("synthesize", synthesize_node)
     builder.add_node("validate_citations", validate_citations_node)
+    builder.add_node("repair_report", repair_report_node)
 
     builder.add_edge(START, "router")
     builder.add_conditional_edges(
@@ -319,7 +390,12 @@ def build_research_graph(
     builder.add_edge("execute_tool", "fuse_evidence")
     builder.add_edge("fuse_evidence", "synthesize")
     builder.add_edge("synthesize", "validate_citations")
-    builder.add_edge("validate_citations", END)
+    builder.add_conditional_edges(
+        "validate_citations",
+        route_after_validation,
+        {"repair_report": "repair_report", END: END},
+    )
+    builder.add_edge("repair_report", "validate_citations")
 
     return builder.compile()
 
@@ -389,6 +465,7 @@ async def run_research(
         "errors": [],
         "steps_executed": 0,
         "tool_calls_executed": 0,
+        "repair_attempts": 0,
         "audit_trail": [start_event],
     }
 
@@ -426,6 +503,7 @@ async def run_research(
         details={
             "steps_executed": final_state["steps_executed"],
             "tool_calls_executed": final_state["tool_calls_executed"],
+            "repair_attempts": final_state["repair_attempts"],
             "total_tokens": sum(u.total_tokens for u in final_state["usage"]),
             "error_count": len(final_state["errors"]),
         },
@@ -442,6 +520,7 @@ async def run_research(
         errors=final_state["errors"],
         steps_executed=final_state["steps_executed"],
         tool_calls_executed=final_state["tool_calls_executed"],
+        repair_attempts=final_state["repair_attempts"],
         total_duration_ms=total_duration_ms,
         audit_trail=[*final_state["audit_trail"], end_event],
     )
