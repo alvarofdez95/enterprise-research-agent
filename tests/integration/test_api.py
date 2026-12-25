@@ -891,3 +891,187 @@ async def test_ready_endpoint_checks_llm_database_and_mcp_and_returns_503_on_fai
         assert mcp_body["checks"]["llm"]["status"] == "ok"
         assert mcp_body["checks"]["database"]["status"] == "ok"
         assert "topsecret" not in mcp_fail.text
+
+
+def _parse_sse_frames(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    frames: list[tuple[str, dict[str, Any]]] = []
+    for block in raw_text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        assert event_name
+        assert data_lines
+        frames.append((event_name, json.loads("\n".join(data_lines))))
+    return frames
+
+
+async def test_research_stream_sse_emits_ordered_events_and_closes_cleanly() -> None:
+    application = create_app(settings=_auth_settings())
+    transport = httpx.ASGITransport(app=application)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # Unauthenticated stream request is rejected before opening an SSE stream.
+        unauth = await client.post("/research/stream", json={"query": "Compara ventas"})
+        assert unauth.status_code == 401
+
+        # Cross-tenant override by a non-admin user is rejected with 403.
+        forbidden = await client.post(
+            "/research/stream",
+            headers=_bearer(ACME_API_KEY),
+            json={"query": "Compara ventas", "tenant_id": "beta-corp"},
+        )
+        assert forbidden.status_code == 403
+
+        # Authorized stream emits ordered SSE events matching the AuditEvent contract.
+        chunks: list[str] = []
+        async with client.stream(
+            "POST",
+            "/research/stream",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "sse-run-01"},
+            json={
+                "query": "Compara ventas de 2025 con tendencias del mercado europeo y CRM",
+                "include_markdown": True,
+                "include_audit_trail": True,
+            },
+        ) as res:
+            assert res.status_code == 200
+            assert res.headers["content-type"].startswith("text/event-stream")
+            assert res.headers.get("x-request-id") == "sse-run-01"
+            assert res.headers.get("x-accel-buffering") == "no"
+            assert "x-ratelimit-limit" in res.headers
+            async for text_chunk in res.aiter_text():
+                chunks.append(text_chunk)
+
+        frames = _parse_sse_frames("".join(chunks))
+        event_names = [name for name, _ in frames]
+
+        assert event_names[0] == "run_started"
+        assert event_names[1] == "router_planned"
+        assert event_names.count("tool_executed") == 3
+        fuse_idx = event_names.index("evidence_fused")
+        report_idx = event_names.index("report_ready")
+        val_idx = event_names.index("citations_validated")
+        assert fuse_idx < report_idx < val_idx
+        assert event_names[-1] == "run_completed"
+
+        # Every frame carries the AuditEvent contract fields and shares run_id/tenant_id.
+        required_audit_keys = {
+            "event_id",
+            "run_id",
+            "timestamp",
+            "event_type",
+            "node",
+            "tenant_id",
+            "duration_ms",
+            "status",
+            "details",
+        }
+        for event_name, payload in frames:
+            assert required_audit_keys.issubset(payload.keys())
+            assert payload["event_type"] == event_name
+            assert payload["run_id"] == "sse-run-01"
+            assert payload["tenant_id"] == "acme"
+
+        # router_planned includes the structured plan.
+        router_payload = frames[1][1]
+        assert set(router_payload["data"]["plan"]["tools"]) == {
+            "sql_query",
+            "web_search",
+            "mcp",
+        }
+
+        # run_completed includes the full ResearchResponse payload with markdown and audit_trail.
+        completed_result = frames[-1][1]["data"]["result"]
+        assert completed_result["run_id"] == "sse-run-01"
+        assert completed_result["citation_validation"]["is_valid"] is True
+        assert completed_result["steps_executed"] == 4
+        assert completed_result["tool_calls_executed"] == 3
+        assert "## Sources" in completed_result["markdown"]
+        assert completed_result["audit_trail"]
+        assert all(
+            "beta_tenant_confidential" not in ev["origin_id"] for ev in completed_result["evidence"]
+        )
+
+
+async def test_research_stream_emits_sanitized_error_event_on_budget_or_runtime_failure() -> None:
+    # 1. Mid-stream budget violation yields structured error event and closes cleanly.
+    tight_app = create_app(
+        settings=_auth_settings(),
+        budget_guard=BudgetGuard(max_steps=2, max_tokens=16_000),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=tight_app),
+        base_url="http://testserver",
+    ) as client:
+        async with client.stream(
+            "POST",
+            "/research/stream",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "sse-budget-01"},
+            json={"query": "Compara ventas con documentos internos"},
+        ) as res:
+            assert res.status_code == 200
+            raw = (await res.aread()).decode("utf-8")
+
+        frames = _parse_sse_frames(raw)
+        assert frames[0][0] == "run_started"
+        assert frames[-1][0] == "error"
+        err_payload = frames[-1][1]
+        assert err_payload["status"] == "error"
+        assert err_payload["data"]["error"]["code"] == "budget_exceeded"
+        assert err_payload["data"]["error"]["run_id"] == "sse-budget-01"
+
+    # 2. Unexpected provider crash emits sanitized internal_server_error without secret leaks.
+    class _CrashLLM:
+        provider = "mock"
+        model = "crash-stream"
+
+        async def generate_text(
+            self,
+            messages: Sequence[LLMMessage],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+        ) -> TextResult:
+            del messages, temperature, max_tokens
+            raise RuntimeError("Crash connecting postgresql://admin:topsecret@db:5432/prod")
+
+        async def generate_structured[TModel: BaseModel](
+            self,
+            messages: Sequence[LLMMessage],
+            schema: type[TModel],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+        ) -> StructuredResult[TModel]:
+            del messages, schema, temperature, max_tokens
+            raise RuntimeError("Crash connecting postgresql://admin:topsecret@db:5432/prod")
+
+    crash_app = create_app(settings=_auth_settings(), llm=_CrashLLM())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=crash_app),
+        base_url="http://testserver",
+    ) as client:
+        async with client.stream(
+            "POST",
+            "/research/stream",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "sse-crash-01"},
+            json={"query": "Compara ventas"},
+        ) as res:
+            assert res.status_code == 200
+            raw = (await res.aread()).decode("utf-8")
+
+        assert "topsecret" not in raw
+        assert "Crash connecting" not in raw
+        frames = _parse_sse_frames(raw)
+        assert [name for name, _ in frames] == ["run_started", "error"]
+        assert frames[-1][1]["data"]["error"] == {
+            "code": "internal_server_error",
+            "message": "An unexpected internal error occurred.",
+            "run_id": "sse-crash-01",
+        }

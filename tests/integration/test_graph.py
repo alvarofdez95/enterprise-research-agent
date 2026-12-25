@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel
 
 from enterprise_research_agent.config import Settings
-from enterprise_research_agent.graph import build_research_graph, run_research
+from enterprise_research_agent.graph import build_research_graph, run_research, stream_research
 from enterprise_research_agent.graph import builder as graph_builder_module
 from enterprise_research_agent.llm import MockLLM
 from enterprise_research_agent.schemas import (
@@ -558,3 +558,68 @@ async def test_graph_stops_after_max_repair_attempts_and_marks_warning() -> None
             tools=create_stub_tool_registry(),
             budget_guard=BudgetGuard(max_steps=4, max_tokens=16_000),
         )
+
+
+async def test_stream_research_emits_tool_failed_and_report_repaired_events() -> None:
+    bad_first = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Cites nonexistent [E99].",
+        key_findings=[Citation(evidence_id="E99", claim="Fabricated.")],
+        analysis="Fabricated [E99].",
+    )
+    fixed_second = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Grounded in [E1].",
+        key_findings=[Citation(evidence_id="E1", claim="Grounded.")],
+        analysis="Verified in [E1].",
+    )
+
+    class _RepairingStreamLLM(MockLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        async def generate_structured[TModel: BaseModel](
+            self,
+            messages: Sequence[LLMMessage],
+            schema: type[TModel],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+        ) -> StructuredResult[TModel]:
+            if schema is ResearchReport:
+                self._calls += 1
+                chosen = bad_first if self._calls == 1 else fixed_second
+                base = await super().generate_structured(
+                    messages, schema, temperature=temperature, max_tokens=max_tokens
+                )
+                return StructuredResult(parsed=schema.model_validate(chosen), usage=base.usage)
+            return await super().generate_structured(
+                messages, schema, temperature=temperature, max_tokens=max_tokens
+            )
+
+    registry = create_stub_tool_registry()
+    registry["sql_query"] = _FailingTool("sql_query")
+
+    events = [
+        ev
+        async for ev in stream_research(
+            "Compara ventas de 2025 con documentos internos",
+            llm=_RepairingStreamLLM(),
+            tools=registry,
+            tenant_id="acme",
+        )
+    ]
+    event_types = [ev.event_type for ev in events]
+
+    assert event_types[0] == "run_started"
+    assert "router_planned" in event_types
+    assert "tool_failed" in event_types
+    assert "tool_executed" in event_types
+    assert "evidence_fused" in event_types
+    assert "report_ready" in event_types
+    assert "report_repaired" in event_types
+    assert event_types.count("citations_validated") == 2
+    assert event_types[-1] == "run_completed"
+    assert events[-1].data is not None
+    assert events[-1].data["result"]["citation_validation"]["is_valid"] is True
