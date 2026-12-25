@@ -13,6 +13,7 @@ from enterprise_research_agent.graph import build_research_graph, run_research
 from enterprise_research_agent.graph import builder as graph_builder_module
 from enterprise_research_agent.llm import MockLLM
 from enterprise_research_agent.schemas import (
+    DEFAULT_AI_TRANSPARENCY_NOTICE,
     Citation,
     Evidence,
     LLMMessage,
@@ -355,3 +356,61 @@ async def test_graph_high_max_tools_per_query_does_not_exhaust_step_budget(
             settings=settings,
             budget_guard=BudgetGuard(max_steps=8, max_tokens=16_000, max_tool_calls=2),
         )
+
+
+@pytest.mark.parametrize(
+    "tampered_notice",
+    [
+        "",
+        "Written solely by a human analyst without AI.",
+    ],
+)
+async def test_graph_enforces_canonical_art50_notice_when_llm_tampers_or_clears_it(
+    tampered_notice: str,
+) -> None:
+    tampered_report = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Regional revenue grew [E1].",
+        key_findings=[Citation(evidence_id="E1", claim="Revenue grew.")],
+        analysis="Confirmed by SQL evidence [E1].",
+        generated_by_ai_notice=tampered_notice,
+    )
+
+    result = await run_research(
+        "Compara ventas de 2025",
+        llm=MockLLM(structured_responses={ResearchReport: tampered_report}),
+        tools=create_stub_tool_registry(),
+    )
+
+    assert result.report.generated_by_ai_notice == DEFAULT_AI_TRANSPARENCY_NOTICE
+    assert DEFAULT_AI_TRANSPARENCY_NOTICE in result.to_markdown()
+    assert result.citation_validation.is_valid is True
+    assert any(
+        ev.event_type == "report_synthesized"
+        and ev.status == "warning"
+        and ev.details.get("notice_overridden") is True
+        for ev in result.audit_trail
+    )
+
+
+async def test_graph_invalidates_unknown_inline_citations_in_analysis() -> None:
+    report_with_bad_analysis_ref = ResearchReport(
+        query="Sales analysis",
+        executive_summary="Grounded summary [E1].",
+        key_findings=[Citation(evidence_id="E1", claim="Grounded finding.")],
+        analysis="Analysis cites [E1, E88] even though only E1 exists.",
+    )
+
+    result = await run_research(
+        "Compara ventas de 2025",
+        llm=MockLLM(structured_responses={ResearchReport: report_with_bad_analysis_ref}),
+        tools=create_stub_tool_registry(),
+    )
+
+    assert result.citation_validation.is_valid is False
+    assert any(
+        issue.code == "unknown_evidence_id"
+        and issue.evidence_id == "E88"
+        and "analysis" in issue.message
+        for issue in result.citation_validation.issues
+    )

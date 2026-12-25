@@ -22,6 +22,7 @@ from enterprise_research_agent.prompts.research import (
 )
 from enterprise_research_agent.schemas.llm import LLMUsage
 from enterprise_research_agent.schemas.research import (
+    DEFAULT_AI_TRANSPARENCY_NOTICE,
     Evidence,
     ResearchPlan,
     ResearchReport,
@@ -247,6 +248,10 @@ def build_research_graph(
             ResearchReport,
             max_tokens=synthesis_max_tokens,
         )
+        raw_report = result.parsed
+        notice_overridden = raw_report.generated_by_ai_notice != DEFAULT_AI_TRANSPARENCY_NOTICE
+        enforced_report = raw_report.with_canonical_ai_notice()
+
         total_tokens = guard.check_tokens([*state["usage"], result.usage])
         event = emit_audit_event(
             run_id=state["run_id"],
@@ -254,15 +259,17 @@ def build_research_graph(
             node="synthesize",
             tenant_id=state["tenant_id"],
             duration_ms=(time.perf_counter() - started) * 1000.0,
+            status="warning" if notice_overridden else "ok",
             details={
-                "cited_count": len(result.parsed.cited_evidence_ids),
+                "cited_count": len(enforced_report.cited_evidence_ids),
+                "notice_overridden": notice_overridden,
                 "total_tokens": total_tokens,
                 "provider": result.usage.provider,
                 "model": result.usage.model,
             },
         )
         return {
-            "report": result.parsed,
+            "report": enforced_report,
             "usage": [result.usage],
             "steps_executed": 1,
             "audit_trail": [event],

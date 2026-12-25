@@ -1,6 +1,11 @@
 """Unit tests for evidence fusion and deterministic citation validation."""
 
-from enterprise_research_agent.schemas import Citation, Evidence, ResearchReport
+from enterprise_research_agent.schemas import (
+    DEFAULT_AI_TRANSPARENCY_NOTICE,
+    Citation,
+    Evidence,
+    ResearchReport,
+)
 from enterprise_research_agent.services import (
     build_evidence_context,
     fuse_evidence,
@@ -148,3 +153,63 @@ def test_validate_citations_catches_unknown_unreferenced_duplicate_and_uncited()
     uncited_result = validate_citations(uncited_report, evidence)
     assert uncited_result.is_valid is False
     assert any(issue.code == "uncited_report" for issue in uncited_result.issues)
+
+
+def test_validate_citations_flags_tampered_and_empty_ai_notice() -> None:
+    evidence = [
+        Evidence(
+            evidence_id="E1",
+            source_type="sql_query",
+            title="Sales",
+            content="North +18%.",
+            origin_id="sql:sales",
+            trust_level="verified_internal",
+        ),
+    ]
+
+    for bad_notice in ("", "   ", "Human-written report with no AI involvement."):
+        tampered = ResearchReport(
+            query="Sales check",
+            executive_summary="North grew 18% [E1].",
+            key_findings=[Citation(evidence_id="E1", claim="North grew 18%.")],
+            analysis="Verified in [E1].",
+            generated_by_ai_notice=bad_notice,
+        )
+        validation = validate_citations(tampered, evidence)
+        assert validation.is_valid is False
+        assert any(issue.code == "tampered_notice" for issue in validation.issues)
+
+        restored = tampered.with_canonical_ai_notice()
+        assert restored.generated_by_ai_notice == DEFAULT_AI_TRANSPARENCY_NOTICE
+        assert validate_citations(restored, evidence).is_valid is True
+
+
+def test_validate_citations_flags_unknown_inline_citations_in_summary_and_analysis() -> None:
+    evidence = [
+        Evidence(
+            evidence_id="E1",
+            source_type="sql_query",
+            title="Sales",
+            content="North +18%.",
+            origin_id="sql:sales",
+            trust_level="verified_internal",
+        ),
+    ]
+    report = ResearchReport(
+        query="Sales check",
+        executive_summary="North grew 18% [E1] and outperformed [E99] in [Q4 forecast].",
+        key_findings=[Citation(evidence_id="E1", claim="North grew 18%.")],
+        analysis="Deep dive confirms [E1, E77] while [E0] is fabricated.",
+    )
+
+    validation = validate_citations(report, evidence)
+    assert validation.is_valid is False
+    unknown_issues = {
+        issue.evidence_id: issue.message
+        for issue in validation.issues
+        if issue.code == "unknown_evidence_id"
+    }
+    assert set(unknown_issues) == {"E99", "E77", "E0"}
+    assert "executive_summary" in unknown_issues["E99"]
+    assert "analysis" in unknown_issues["E77"]
+    assert "analysis" in unknown_issues["E0"]
