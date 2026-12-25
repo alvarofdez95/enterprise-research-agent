@@ -83,13 +83,19 @@ async def test_postgres_run_store_isolation_retention_and_gdpr_erasure() -> None
     store = PostgresRunStore(database_url=os.environ["DATABASE_URL"])
     store.ensure_schema()
 
+    # Use in-memory RAG to build deterministic run fixtures independent of prior pgvector erasures.
+    memory_settings = Settings(retriever_backend="memory")
     acme_run = await run_research(
         "Review ACME onboarding documents for Maria Garcia",
+        settings=memory_settings,
         tenant_id="acme",
         run_id="pg-acme-maria",
     )
+    assert any(ev.data_subject_id == "subject-maria-garcia" for ev in acme_run.evidence)
+
     beta_run = await run_research(
         "Check internal documents on Project Horizon",
+        settings=memory_settings,
         tenant_id="beta-corp",
         run_id="pg-beta-horizon",
     )
