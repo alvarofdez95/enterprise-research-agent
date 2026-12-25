@@ -1,5 +1,6 @@
 """HTTP request and response models for the FastAPI interface."""
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -7,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 from enterprise_research_agent.observability.audit import AuditEvent
 from enterprise_research_agent.schemas.research import Evidence, ResearchPlan, ResearchReport
 from enterprise_research_agent.services.citations import CitationValidationResult
+from enterprise_research_agent.storage.runs import RunStatus, StoredRunSummary
 
 
 class ResearchRequest(BaseModel):
@@ -100,3 +102,35 @@ class ErrorResponse(BaseModel):
     """Top-level HTTP error envelope: {"error": {"code", "message", "run_id"}}."""
 
     error: ErrorDetail
+
+
+class PaginatedRunsResponse(BaseModel):
+    """Paginated run history list returned by GET /runs."""
+
+    items: list[StoredRunSummary] = Field(default_factory=list)
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1)
+    offset: int = Field(ge=0)
+
+
+class RunDetailResponse(ResearchResponse):
+    """Persisted run detail returned by GET /runs/{run_id}."""
+
+    tenant_id: str | None = None
+    status: RunStatus = "ok"
+    created_at: datetime
+
+
+class RunDeleteResponse(BaseModel):
+    """Confirmation returned by DELETE /runs/{run_id}."""
+
+    deleted: bool = True
+    run_id: str
+
+
+class RunAuditResponse(BaseModel):
+    """Audit trail returned by GET /runs/{run_id}/audit."""
+
+    run_id: str
+    tenant_id: str | None = None
+    audit_trail: list[AuditEvent] = Field(default_factory=list)

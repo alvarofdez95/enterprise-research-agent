@@ -3,7 +3,7 @@
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -633,6 +633,7 @@ async def stream_research(
     run_id: str | None = None,
     include_markdown: bool = True,
     include_audit_trail: bool = True,
+    on_complete: Callable[[ResearchRunResult], Any] | None = None,
 ) -> AsyncIterator[ResearchStreamEvent]:
     """Stream graph progress events mirroring the AuditEvent contract via LangGraph astream."""
     active_settings = settings or get_settings()
@@ -825,6 +826,8 @@ async def stream_research(
             total_duration_ms=total_duration_ms,
             audit_trail=audit_trail,
         )
+        if on_complete is not None:
+            on_complete(result)
 
         result_payload: dict[str, Any] = {
             "run_id": result.run_id,

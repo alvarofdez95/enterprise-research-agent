@@ -26,6 +26,9 @@ AuditEventType = Literal[
     "rate_limit_exceeded",
     "api_error",
     "sql_policy_violation",
+    "run_deleted",
+    "runs_purged",
+    "gdpr_erasure",
 ]
 
 AuditStatus = Literal["ok", "warning", "error"]

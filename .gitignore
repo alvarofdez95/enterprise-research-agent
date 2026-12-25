@@ -52,3 +52,5 @@ coverage.xml
 embeddings/
 vector_store/
 eval-reports/
+*.db
+*.sqlite3
