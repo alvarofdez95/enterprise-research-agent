@@ -30,6 +30,7 @@ from enterprise_research_agent.security import (
     SQLPolicyViolation,
 )
 from enterprise_research_agent.tools import (
+    MCPResearchTool,
     RAGResearchTool,
     SafeSQLTool,
     create_stub_tool_registry,
@@ -77,7 +78,7 @@ def _bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def test_health_and_graph_endpoints_return_redacted_status_and_mermaid() -> None:
+async def test_health_and_graph_endpoints_return_minimal_liveness_and_mermaid() -> None:
     application = create_app(settings=Settings())
     transport = httpx.ASGITransport(app=application)
 
@@ -85,9 +86,9 @@ async def test_health_and_graph_endpoints_return_redacted_status_and_mermaid() -
         health_res = await client.get("/health")
         assert health_res.status_code == 200
         health_data = health_res.json()
+        assert set(health_data.keys()) == {"status", "version"}
         assert health_data["status"] == "ok"
-        assert health_data["config"]["llm_provider"] == "mock"
-        assert "credentials_configured" in health_data["config"]
+        assert health_data["version"]
 
         graph_res = await client.get("/graph")
         assert graph_res.status_code == 200
@@ -95,6 +96,7 @@ async def test_health_and_graph_endpoints_return_redacted_status_and_mermaid() -
         assert "router" in graph_data["nodes"]
         assert "execute_tool" in graph_data["nodes"]
         assert "validate_citations" in graph_data["nodes"]
+        assert "repair_report" in graph_data["nodes"]
         assert "router" in graph_data["mermaid"]
 
 
@@ -770,3 +772,122 @@ async def test_request_id_correlates_success_not_found_and_sanitizes_invalid_hea
         assert generated is not None
         assert generated != "bad id with spaces!"
         assert len(generated) == 12
+
+
+async def test_admin_config_requires_admin_role_and_returns_redacted_summary(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    application = create_app(settings=_auth_settings())
+    transport = httpx.ASGITransport(app=application)
+
+    audit_logger = logging.getLogger(AUDIT_LOGGER_NAME)
+    audit_logger.propagate = True
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Anonymous caller -> 401
+        unauth = await client.get("/admin/config")
+        assert unauth.status_code == 401
+        assert unauth.headers.get("www-authenticate") == "Bearer"
+        assert unauth.json()["error"]["code"] == "authentication_failed"
+
+        # 2. Non-admin API key -> 403 + auth_denied audit event
+        with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
+            user_res = await client.get("/admin/config", headers=_bearer(ACME_API_KEY))
+        assert user_res.status_code == 403
+        assert user_res.json()["error"]["code"] == "authorization_denied"
+        assert "admin" in user_res.json()["error"]["message"].lower()
+        assert any(
+            json.loads(rec.message)["event_type"] == "auth_denied"
+            and json.loads(rec.message)["details"].get("reason") == "Admin role required."
+            for rec in caplog.records
+        )
+
+        # 3. Non-admin JWT -> 403
+        user_jwt = issue_jwt(
+            subject="analyst@acme.example",
+            tenant_id="acme",
+            role="user",
+            secret=TEST_JWT_SECRET,
+        )
+        user_jwt_res = await client.get("/admin/config", headers=_bearer(user_jwt))
+        assert user_jwt_res.status_code == 403
+
+        # 4. Admin API key -> 200 with redacted public_summary
+        admin_res = await client.get("/admin/config", headers=_bearer(ADMIN_API_KEY))
+        assert admin_res.status_code == 200
+        payload = admin_res.json()
+        assert payload["version"]
+        assert payload["config"]["llm_provider"] == "mock"
+        assert payload["config"]["credentials_configured"]["api_auth_keys"] is True
+        assert payload["config"]["credentials_configured"]["api_jwt_secret"] is True
+        assert ADMIN_API_KEY not in admin_res.text
+        assert TEST_JWT_SECRET not in admin_res.text
+
+        # 5. Admin JWT -> 200
+        admin_jwt = issue_jwt(
+            subject="admin@acme.example",
+            tenant_id=None,
+            role="admin",
+            secret=TEST_JWT_SECRET,
+        )
+        admin_jwt_res = await client.get("/admin/config", headers=_bearer(admin_jwt))
+        assert admin_jwt_res.status_code == 200
+
+
+async def test_ready_endpoint_checks_llm_database_and_mcp_and_returns_503_on_failure() -> None:
+    # 1. Default application is ready across llm, database, and mcp.
+    healthy_app = create_app(settings=Settings())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=healthy_app),
+        base_url="http://testserver",
+    ) as client:
+        ready_res = await client.get("/ready")
+        assert ready_res.status_code == 200
+        ready_body = ready_res.json()
+        assert ready_body["status"] == "ready"
+        assert ready_body["version"]
+        assert set(ready_body["checks"].keys()) == {"llm", "database", "mcp"}
+        assert all(item["status"] == "ok" for item in ready_body["checks"].values())
+
+    # 2. Closed SQLite connection marks database check as error and returns 503.
+    broken_sql = SafeSQLTool()
+    broken_sql.close()
+    degraded_db_tools = create_stub_tool_registry()
+    degraded_db_tools["sql_query"] = broken_sql
+    degraded_db_app = create_app(settings=Settings(), tools=degraded_db_tools)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=degraded_db_app),
+        base_url="http://testserver",
+    ) as client:
+        db_fail = await client.get("/ready")
+        assert db_fail.status_code == 503
+        db_body = db_fail.json()
+        assert db_body["status"] == "not_ready"
+        assert db_body["checks"]["database"]["status"] == "error"
+        assert db_body["checks"]["llm"]["status"] == "ok"
+        assert db_body["checks"]["mcp"]["status"] == "ok"
+
+    # 3. Failing MCP backend returns 503 without leaking raw exception credentials.
+    class _BrokenMCPBackend:
+        async def list_tools(self) -> list[Any]:
+            raise RuntimeError("Failed connecting to https://user:topsecret@mcp.internal:9443")
+
+        async def call_tool(self, name: str, arguments: Any) -> dict[str, Any]:
+            del name, arguments
+            return {}
+
+    degraded_mcp_tools = create_stub_tool_registry()
+    degraded_mcp_tools["mcp"] = MCPResearchTool(backend=_BrokenMCPBackend())
+    degraded_mcp_app = create_app(settings=Settings(), tools=degraded_mcp_tools)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=degraded_mcp_app),
+        base_url="http://testserver",
+    ) as client:
+        mcp_fail = await client.get("/ready")
+        assert mcp_fail.status_code == 503
+        mcp_body = mcp_fail.json()
+        assert mcp_body["status"] == "not_ready"
+        assert mcp_body["checks"]["mcp"]["status"] == "error"
+        assert mcp_body["checks"]["llm"]["status"] == "ok"
+        assert mcp_body["checks"]["database"]["status"] == "ok"
+        assert "topsecret" not in mcp_fail.text

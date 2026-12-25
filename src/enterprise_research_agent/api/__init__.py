@@ -13,16 +13,20 @@ from enterprise_research_agent.api.auth import (
 )
 from enterprise_research_agent.api.middleware import RateLimitDecision, TenantRateLimiter
 from enterprise_research_agent.api.schemas import (
+    AdminConfigResponse,
     ErrorDetail,
     ErrorResponse,
     GraphStructureResponse,
     HealthResponse,
+    ReadinessCheck,
+    ReadinessResponse,
     ResearchRequest,
     ResearchResponse,
 )
 
 __all__ = [
     "APIKeyRecord",
+    "AdminConfigResponse",
     "AuthPrincipal",
     "AuthService",
     "AuthenticationError",
@@ -32,6 +36,8 @@ __all__ = [
     "GraphStructureResponse",
     "HealthResponse",
     "RateLimitDecision",
+    "ReadinessCheck",
+    "ReadinessResponse",
     "ResearchRequest",
     "ResearchResponse",
     "TenantRateLimiter",
