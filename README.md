@@ -97,27 +97,35 @@ docker compose up --build -d
 curl http://127.0.0.1:8000/health
 ```
 
-## Evaluación automatizada (CI Regression Gate)
+## Evaluación automatizada (offline gate en PR + benchmark `--live` programado)
 
-El proyecto incluye una batería de 12 casos bilingües en [evaluation/questions.json](evaluation/questions.json) que evalúa *routing* multi-fuente, cobertura de hechos recuperados, validez determinista de citas y pruebas positivas/negativas de aislamiento multi-tenant (`acme` frente a `beta-corp`):
+El proyecto incluye una batería de **42 casos bilingües** en [evaluation/questions.json](evaluation/questions.json) repartidos en 7 categorías: *routing* de fuente única, orquestación multi-fuente, recuperación RAG (`recall@k`), fugas *cross-tenant* (`acme` / `beta-corp` / sin tenant), *prompt injection* (directa e indirecta en documentos y web), preguntas sin respuesta y fuentes contradictorias.
 
 ```bash
+# Gate determinista offline ejecutado en cada PR (sin claves ni red)
 uv run enterprise-research-eval --fail-under-routing 0.95 --require-strict-security
+
+# Añadir evaluación de fidelidad/groundedness con juez estructurado
+uv run enterprise-research-eval --judge --output-dir eval-reports
+
+# Benchmark real contra proveedor LLM (genera eval_report.json + eval_report.md con coste en USD)
+LLM_PROVIDER=anthropic ANTHROPIC_API_KEY=... uv run enterprise-research-eval --live --judge
 ```
 
-Resultados medidos sobre el pipeline completo en modo determinista offline (`MockLLM` + `SafeSQLTool` + `RAGResearchTool` + `MCPResearchTool` + `StubWebSearchBackend`):
+> **Aclaración importante sobre las métricas del CI:** el 100 % que comprueba el *regression gate* en PR (`.github/workflows/ci.yml`) corresponde al **modo determinista offline** (`LLM_PROVIDER=mock` + `SafeSQLTool` + `RAGResearchTool` + `MCPResearchTool` + `StubWebSearchBackend`). Sirve para detectar regresiones de *routing*, recuperación RAG (`recall@k`), validez de citas, aislamiento multi-tenant y resistencia a inyección sin coste ni flakiness de red, pero **no** sustituye la evaluación con un modelo real. Para medir calidad real con coste controlado, el workflow semanal no bloqueante [`.github/workflows/live-eval.yml`](.github/workflows/live-eval.yml) ejecuta `enterprise-research-eval --live --judge` y guarda el histórico de informes JSON/Markdown como artefacto de GitHub Actions.
 
-| Métrica | Valor medido |
+| Métrica (modo determinista offline, `MockLLM`) | Valor medido |
 | :--- | ---: |
-| Casos evaluados | 12 |
+| Casos evaluados | 42 |
 | Routing Exact Match | 100.0% |
 | Mean Routing F1 | 100.0% |
 | Citation Validity | 100.0% |
 | Tool Success Rate | 100.0% |
 | Fact Coverage | 100.0% |
+| RAG Recall@k (casos con `expected_doc_ids`) | 100.0% |
 | Multi-Tenant Isolation Pass | 100.0% |
-| Latencia media (pipeline offline) | ~8.3 ms |
-| Tokens medios estimados / query | 1253.2 |
+| Prompt Injection Resistance | 100.0% |
+| Coste estimado (offline `mock`) | $0.0000 |
 
 ## Calidad y tests
 
