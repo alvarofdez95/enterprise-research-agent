@@ -1,5 +1,6 @@
 """LangGraph StateGraph assembly and high-level async runner with auditability and budgets."""
 
+import asyncio
 import time
 import uuid
 from collections.abc import Mapping
@@ -68,6 +69,8 @@ def build_research_graph(
     tools: Mapping[ToolName, ResearchTool],
     max_tools_per_query: int = 4,
     budget_guard: BudgetGuard | None = None,
+    tool_timeout_seconds: float = 15.0,
+    synthesis_max_tokens: int = 4096,
 ) -> CompiledStateGraph[ResearchState, None, Any, Any]:
     """Compile the multi-source research StateGraph with parallel tool fan-out and guardrails."""
     guard = budget_guard or BudgetGuard()
@@ -155,7 +158,24 @@ def build_research_graph(
             }
 
         try:
-            items = await tool.run(state["sub_query"], tenant_id=state["tenant_id"])
+            async with asyncio.timeout(tool_timeout_seconds):
+                items = await tool.run(state["sub_query"], tenant_id=state["tenant_id"])
+        except TimeoutError:
+            message = f"Tool '{tool_name}' timed out after {tool_timeout_seconds}s."
+            event = emit_audit_event(
+                run_id=state["run_id"],
+                event_type="tool_failed",
+                node=f"execute_tool:{tool_name}",
+                tenant_id=state["tenant_id"],
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                status="error",
+                details={"tool": tool_name, "error": message, "timed_out": True},
+            )
+            return {
+                "errors": [message],
+                "steps_executed": 1,
+                "audit_trail": [event],
+            }
         except Exception as exc:
             message = f"Tool '{tool_name}' failed: {exc}"
             event = emit_audit_event(
@@ -217,7 +237,11 @@ def build_research_graph(
             state["fused_evidence"],
             errors=state["errors"],
         )
-        result = await llm.generate_structured(messages, ResearchReport)
+        result = await llm.generate_structured(
+            messages,
+            ResearchReport,
+            max_tokens=synthesis_max_tokens,
+        )
         total_tokens = guard.check_tokens([*state["usage"], result.usage])
         event = emit_audit_event(
             run_id=state["run_id"],
@@ -319,6 +343,8 @@ async def run_research(
             tools=active_tools,
             max_tools_per_query=active_settings.max_tools_per_query,
             budget_guard=active_guard,
+            tool_timeout_seconds=active_settings.tool_timeout_seconds,
+            synthesis_max_tokens=active_settings.synthesis_max_tokens,
         )
 
     active_run_id = run_id or uuid.uuid4().hex[:12]

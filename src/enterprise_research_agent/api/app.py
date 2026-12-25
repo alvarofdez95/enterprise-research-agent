@@ -267,6 +267,8 @@ def create_app(
                 tools=active_tools,
                 max_tools_per_query=active_settings.max_tools_per_query,
                 budget_guard=active_guard,
+                tool_timeout_seconds=active_settings.tool_timeout_seconds,
+                synthesis_max_tokens=active_settings.synthesis_max_tokens,
             )
             runtime = _AppRuntime(
                 settings=active_settings,

@@ -21,6 +21,8 @@ def create_llm_client(settings: Settings | None = None) -> LLMClient:
         return AnthropicLLM(
             api_key=active.anthropic_api_key.get_secret_value(),
             model=active.llm_model,
+            timeout_seconds=active.llm_timeout_seconds,
+            max_retries=active.llm_max_retries,
         )
 
     if active.llm_provider == "openai":
@@ -31,6 +33,8 @@ def create_llm_client(settings: Settings | None = None) -> LLMClient:
             api_key=active.openai_api_key.get_secret_value(),
             model=active.llm_model,
             base_url=active.llm_base_url,
+            timeout_seconds=active.llm_timeout_seconds,
+            max_retries=active.llm_max_retries,
         )
 
     if active.llm_provider == "ollama":
@@ -38,6 +42,8 @@ def create_llm_client(settings: Settings | None = None) -> LLMClient:
             provider="ollama",
             model=active.llm_model,
             base_url=active.llm_base_url,
+            timeout_seconds=active.llm_timeout_seconds,
+            max_retries=active.llm_max_retries,
         )
 
     raise LLMConfigurationError(f"Unsupported llm_provider: {active.llm_provider!r}")

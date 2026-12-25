@@ -4,7 +4,9 @@ from enterprise_research_agent.llm.anthropic import AnthropicLLM
 from enterprise_research_agent.llm.errors import (
     LLMConfigurationError,
     LLMError,
+    LLMOutputTruncatedError,
     LLMProviderDependencyError,
+    LLMProviderError,
     LLMStructuredOutputError,
     LLMTimeoutError,
 )
@@ -18,7 +20,9 @@ __all__ = [
     "LLMClient",
     "LLMConfigurationError",
     "LLMError",
+    "LLMOutputTruncatedError",
     "LLMProviderDependencyError",
+    "LLMProviderError",
     "LLMStructuredOutputError",
     "LLMTimeoutError",
     "MockLLM",

@@ -1,5 +1,6 @@
 """Unit tests for LLMClient protocol, MockLLM, provider adapters, and factory."""
 
+import asyncio
 import builtins
 from types import SimpleNamespace
 from typing import Any
@@ -12,8 +13,11 @@ from enterprise_research_agent.llm import (
     AnthropicLLM,
     LLMClient,
     LLMConfigurationError,
+    LLMOutputTruncatedError,
     LLMProviderDependencyError,
+    LLMProviderError,
     LLMStructuredOutputError,
+    LLMTimeoutError,
     MockLLM,
     OpenAICompatibleLLM,
     create_llm_client,
@@ -280,3 +284,133 @@ def test_create_llm_client_factory(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(LLMProviderDependencyError, match="openai"):
         create_llm_client(Settings(llm_provider="ollama", llm_model="llama3.2"))
+
+
+class _HTTPStatusStubError(RuntimeError):
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+async def test_anthropic_retries_transient_429_twice_and_succeeds_with_backoff() -> None:
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    class _FlakyAnthropicMessages:
+        async def create(self, **kwargs: Any) -> Any:
+            nonlocal attempts
+            del kwargs
+            attempts += 1
+            if attempts <= 2:
+                raise _HTTPStatusStubError("Rate limit reached", status_code=429)
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="Recovered after 429")],
+                stop_reason="end_turn",
+                usage=SimpleNamespace(input_tokens=15, output_tokens=10),
+            )
+
+    llm = AnthropicLLM(
+        client=SimpleNamespace(messages=_FlakyAnthropicMessages()),
+        max_retries=2,
+        backoff_base_seconds=0.25,
+        sleep_fn=_fake_sleep,
+    )
+    result = await llm.generate_text([LLMMessage(role="user", content="Ping")])
+
+    assert result.content == "Recovered after 429"
+    assert attempts == 3
+    assert sleeps == [0.25, 0.5]
+
+
+async def test_openai_does_not_retry_4xx_and_raises_llm_timeout_on_slow_calls() -> None:
+    calls = 0
+    sleeps: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    class _UnauthorizedCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            nonlocal calls
+            del kwargs
+            calls += 1
+            raise _HTTPStatusStubError("Invalid credentials", status_code=401)
+
+    unauth_llm = OpenAICompatibleLLM(
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_UnauthorizedCompletions())),
+        max_retries=2,
+        sleep_fn=_fake_sleep,
+    )
+    with pytest.raises(LLMProviderError) as err_info:
+        await unauth_llm.generate_text([LLMMessage(role="user", content="Hello")])
+    assert err_info.value.status_code == 401
+    assert err_info.value.retryable is False
+    assert calls == 1
+    assert sleeps == []
+
+    timeout_attempts = 0
+
+    class _SlowCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            nonlocal timeout_attempts
+            del kwargs
+            timeout_attempts += 1
+            await asyncio.sleep(0.2)
+            return SimpleNamespace(choices=[], usage=None)
+
+    slow_llm = OpenAICompatibleLLM(
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_SlowCompletions())),
+        timeout_seconds=0.03,
+        max_retries=1,
+        backoff_base_seconds=0.1,
+        sleep_fn=_fake_sleep,
+    )
+    with pytest.raises(LLMTimeoutError, match="timed out"):
+        await slow_llm.generate_text([LLMMessage(role="user", content="Slow")])
+    assert timeout_attempts == 2
+    assert sleeps == [0.1]
+
+
+async def test_adapters_fail_clearly_when_response_is_truncated_at_max_tokens() -> None:
+    class _TruncatedAnthropic:
+        async def create(self, **kwargs: Any) -> Any:
+            del kwargs
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="partial...")],
+                stop_reason="max_tokens",
+                usage=SimpleNamespace(input_tokens=100, output_tokens=1024),
+            )
+
+    anth = AnthropicLLM(client=SimpleNamespace(messages=_TruncatedAnthropic()))
+    with pytest.raises(LLMOutputTruncatedError, match="stop_reason='max_tokens'"):
+        await anth.generate_structured(
+            [LLMMessage(role="user", content="Long report")],
+            ResearchReport,
+            max_tokens=1024,
+        )
+
+    class _TruncatedOpenAI:
+        async def create(self, **kwargs: Any) -> Any:
+            del kwargs
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='{"query": "partial'),
+                        finish_reason="length",
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=100, completion_tokens=1024),
+            )
+
+    oai = OpenAICompatibleLLM(
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_TruncatedOpenAI()))
+    )
+    with pytest.raises(LLMOutputTruncatedError, match="finish_reason='length'"):
+        await oai.generate_structured(
+            [LLMMessage(role="user", content="Long report")],
+            ResearchReport,
+            max_tokens=1024,
+        )
