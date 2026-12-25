@@ -3,12 +3,16 @@ services:
     image: pgvector/pgvector:pg16
     container_name: enterprise-research-pgvector
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-researchdb}
       POSTGRES_USER: ${POSTGRES_USER:-research}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-research}
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    # PostgreSQL is kept internal to the Compose network by default (never published on the host).
+    expose:
+      - "5432"
     volumes:
       - pgvector_data:/var/lib/postgresql/data
     healthcheck:
@@ -17,25 +21,50 @@ services:
       timeout: 5s
       retries: 5
 
-  api:
+  ingest:
+    image: enterprise-research-agent:local
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: enterprise-research-api
-    restart: unless-stopped
+      args:
+        EXTRAS: ${DOCKER_EXTRAS:-pgvector,anthropic,openai}
+    container_name: enterprise-research-ingest
+    restart: "no"
+    env_file:
+      - path: .env
+        required: false
     depends_on:
       db:
         condition: service_healthy
     environment:
+      RETRIEVER_BACKEND: pgvector
+      DATABASE_URL: postgresql://${POSTGRES_USER:-research}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-researchdb}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    command: ["enterprise-research-ingest", "--documents-dir", "data/documents"]
+
+  api:
+    image: enterprise-research-agent:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        EXTRAS: ${DOCKER_EXTRAS:-pgvector,anthropic,openai}
+    container_name: enterprise-research-api
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    depends_on:
+      db:
+        condition: service_healthy
+      ingest:
+        condition: service_completed_successfully
+    environment:
       LLM_PROVIDER: ${LLM_PROVIDER:-mock}
       LLM_MODEL: ${LLM_MODEL:-claude-sonnet-4-6}
       WEB_SEARCH_PROVIDER: ${WEB_SEARCH_PROVIDER:-stub}
-      RETRIEVER_BACKEND: ${RETRIEVER_BACKEND:-memory}
-      DATABASE_URL: ${DATABASE_URL:-postgresql://research:research@db:5432/researchdb}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
-      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      RETRIEVER_BACKEND: ${RETRIEVER_BACKEND:-pgvector}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-research}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-researchdb}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     ports:
       - "${API_PORT:-8000}:8000"

@@ -16,13 +16,17 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.12.15"
           enable-cache: true
 
       - name: Set up Python
         run: uv python install 3.12
 
+      - name: Verify lockfile is up to date
+        run: uv lock --check
+
       - name: Install dependencies
-        run: uv sync --locked
+        run: uv sync --locked --all-groups
 
       - name: Lint (ruff)
         run: uv run ruff check .
@@ -33,8 +37,87 @@ jobs:
       - name: Type check (mypy)
         run: uv run mypy src tests
 
-      - name: Run tests with coverage
-        run: uv run pytest --cov=enterprise_research_agent --cov-report=term-missing
+      - name: Run tests with coverage gate (>=90%)
+        run: uv run pytest --cov=enterprise_research_agent --cov-report=term-missing --cov-fail-under=90
 
       - name: Run evaluation regression gate
         run: uv run enterprise-research-eval --fail-under-routing 0.95 --require-strict-security
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.15"
+          enable-cache: true
+
+      - name: Audit locked dependencies for vulnerabilities
+        run: uv audit --preview-features audit-command --locked
+
+  pgvector-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: researchdb
+          POSTGRES_USER: research
+          POSTGRES_PASSWORD: ci_pgvector_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U research -d researchdb"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.15"
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install pgvector extra and test dependencies
+        run: uv sync --locked --extra pgvector --all-groups
+
+      - name: Run standalone pgvector RAG ingestion CLI
+        env:
+          RETRIEVER_BACKEND: pgvector
+          DATABASE_URL: postgresql://research:ci_pgvector_test_password@127.0.0.1:5432/researchdb
+        run: uv run enterprise-research-ingest --documents-dir data/documents --reset --json
+
+      - name: Run live pgvector integration tests
+        env:
+          RETRIEVER_BACKEND: pgvector
+          DATABASE_URL: postgresql://research:ci_pgvector_test_password@127.0.0.1:5432/researchdb
+        run: uv run pytest -m pgvector -v
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose configuration
+        env:
+          POSTGRES_PASSWORD: ci_compose_validation_password
+        run: docker compose config -q
+
+      - name: Build production container image with default extras
+        run: docker build -t enterprise-research-agent:ci .
+
+      - name: Smoke-test installed extras and entrypoints inside image
+        run: |
+          docker run --rm enterprise-research-agent:ci python -c "import anthropic, openai, psycopg; print('extras ok')"
+          docker run --rm enterprise-research-agent:ci enterprise-research-agent --version
+          docker run --rm enterprise-research-agent:ci enterprise-research-ingest --help >/dev/null
