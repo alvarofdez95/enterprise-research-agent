@@ -1247,3 +1247,199 @@ async def test_lifespan_startup_purges_expired_runs_by_retention_days() -> None:
         assert store.get_run("fresh-run-1", tenant_id="acme") is not None
 
     store.close()
+
+
+async def test_documents_upload_query_cite_and_gdpr_erasure_full_lifecycle() -> None:
+    store = SQLiteRunStore()
+    application = create_app(settings=_auth_settings(), run_store=store)
+    transport = httpx.ASGITransport(app=application)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Upload Markdown document tagged with data_subject_id (tenant derived from token).
+        doc_content = (
+            b"---\n"
+            b"tenant_id: beta-corp\n"
+            b"title: Elena Ruiz Robotics Calibration\n"
+            b"---\n\n"
+            b"Contact: Elena Ruiz. Robotics calibration protocol ZETA-912 requires "
+            b"daily torque verification and EU data residency logging.\n"
+        )
+        upload_res = await client.post(
+            "/documents",
+            headers=_bearer(ACME_API_KEY),
+            files={"file": ("elena_calibration.md", doc_content, "text/markdown")},
+            data={"data_subject_id": "subject-elena-ruiz"},
+        )
+        assert upload_res.status_code == 202
+        job = upload_res.json()
+        assert job["doc_id"] == "elena_calibration"
+        assert job["tenant_id"] == "acme"  # frontmatter beta-corp was ignored
+        assert job["data_subject_id"] == "subject-elena-ruiz"
+
+        # 2. Check background ingestion job status (and cross-tenant isolation on job lookup).
+        job_status = await client.get(
+            f"/documents/jobs/{job['job_id']}",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert job_status.status_code == 200
+        assert job_status.json()["status"] == "completed"
+        assert job_status.json()["chunks_indexed"] >= 1
+        assert (
+            await client.get(
+                f"/documents/jobs/{job['job_id']}",
+                headers=_bearer(BETA_API_KEY),
+            )
+        ).status_code == 404
+
+        # 3. Document appears in GET /documents for acme (filtered by data_subject_id), not beta.
+        acme_docs = await client.get(
+            "/documents?data_subject_id=subject-elena-ruiz",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert acme_docs.status_code == 200
+        assert acme_docs.json()["total"] == 1
+        assert acme_docs.json()["items"][0]["doc_id"] == "elena_calibration"
+
+        beta_docs = await client.get(
+            "/documents?data_subject_id=subject-elena-ruiz",
+            headers=_bearer(BETA_API_KEY),
+        )
+        assert beta_docs.status_code == 200
+        assert beta_docs.json()["total"] == 0
+
+        # 4. Query via POST /research -> retrieves and cites the uploaded document!
+        query_res = await client.post(
+            "/research",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "run-elena-before"},
+            json={
+                "query": "Search internal documents for Elena Ruiz robotics protocol ZETA-912",
+            },
+        )
+        assert query_res.status_code == 200
+        before_body = query_res.json()
+        assert before_body["citation_validation"]["is_valid"] is True
+        matching_evidence = [ev for ev in before_body["evidence"] if "ZETA-912" in ev["content"]]
+        assert matching_evidence
+        assert matching_evidence[0]["evidence_id"] in before_body["report"]["cited_evidence_ids"]
+        assert (
+            await client.get("/runs/run-elena-before", headers=_bearer(ACME_API_KEY))
+        ).status_code == 200
+
+        # 5. Execute GDPR Art. 17 erasure for subject-elena-ruiz.
+        erasure_res = await client.post(
+            "/gdpr/erasure",
+            headers=_bearer(ACME_API_KEY),
+            json={"data_subject_id": "subject-elena-ruiz"},
+        )
+        assert erasure_res.status_code == 200
+        receipt = erasure_res.json()
+        assert receipt["data_subject_id"] == "subject-elena-ruiz"
+        assert receipt["tenant_id"] == "acme"
+        assert receipt["deleted_chunk_ids"]
+        assert receipt["index_compacted"] is True
+        assert receipt["verified_absent"] is True
+        assert "run-elena-before" in receipt["deleted_run_ids"]
+        assert receipt["runs_verified_absent"] is True
+
+        # 6. Follow-up query no longer returns the erased content, and history run is purged.
+        after_res = await client.post(
+            "/research",
+            headers={**_bearer(ACME_API_KEY), "X-Request-ID": "run-elena-after"},
+            json={
+                "query": "Search internal documents for Elena Ruiz robotics protocol ZETA-912",
+            },
+        )
+        assert after_res.status_code == 200
+        after_body = after_res.json()
+        assert all("ZETA-912" not in ev["content"] for ev in after_body["evidence"])
+        assert (
+            await client.get("/runs/run-elena-before", headers=_bearer(ACME_API_KEY))
+        ).status_code == 404
+        docs_after = await client.get(
+            "/documents?data_subject_id=subject-elena-ruiz",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert docs_after.json()["total"] == 0
+
+    store.close()
+
+
+async def test_documents_api_validates_pdf_type_size_and_tenant_delete() -> None:
+    application = create_app(
+        settings=_auth_settings(max_document_upload_bytes=2_048),
+    )
+    transport = httpx.ASGITransport(app=application)
+
+    minimal_pdf = (
+        b"%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\n"
+        b"BT /F1 12 Tf (PDF compliance SOP OMEGA-55) Tj ET\n"
+        b"endstream\nendobj\n%%EOF\n"
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. Valid PDF upload succeeds and becomes retrievable + deletable by owner.
+        pdf_res = await client.post(
+            "/documents",
+            headers=_bearer(ACME_API_KEY),
+            files={"file": ("omega_sop.pdf", minimal_pdf, "application/pdf")},
+        )
+        assert pdf_res.status_code == 202
+        pdf_job = await client.get(
+            f"/documents/jobs/{pdf_res.json()['job_id']}",
+            headers=_bearer(ACME_API_KEY),
+        )
+        assert pdf_job.json()["status"] == "completed"
+
+        # 2. Disallowed extension -> 415; fake PDF magic bytes -> 415; oversized -> 413.
+        bad_ext = await client.post(
+            "/documents",
+            headers=_bearer(ACME_API_KEY),
+            files={"file": ("script.sh", b"#!/bin/sh\necho hi", "text/plain")},
+        )
+        assert bad_ext.status_code == 415
+        assert bad_ext.json()["error"]["code"] == "unsupported_media_type"
+
+        fake_pdf = await client.post(
+            "/documents",
+            headers=_bearer(ACME_API_KEY),
+            files={"file": ("spoof.pdf", b"plain text pretending to be pdf", "application/pdf")},
+        )
+        assert fake_pdf.status_code == 415
+
+        oversized = await client.post(
+            "/documents",
+            headers=_bearer(ACME_API_KEY),
+            files={"file": ("huge.txt", b"a" * 3_000, "text/plain")},
+        )
+        assert oversized.status_code == 413
+        assert oversized.json()["error"]["code"] == "request_too_large"
+
+        # 3. Non-admin cannot delete global policy, another tenant's doc, or erase another tenant.
+        assert (
+            await client.delete(
+                "/documents/eu_ai_act_internal_policy",
+                headers=_bearer(ACME_API_KEY),
+            )
+        ).status_code == 404
+        assert (
+            await client.delete(
+                "/documents/beta_tenant_confidential",
+                headers=_bearer(ACME_API_KEY),
+            )
+        ).status_code == 404
+        assert (
+            await client.post(
+                "/gdpr/erasure",
+                headers=_bearer(ACME_API_KEY),
+                json={"data_subject_id": "subject-1", "tenant_id": "beta-corp"},
+            )
+        ).status_code == 403
+
+        # 4. Owner deletes uploaded PDF cleanly; second delete returns 404.
+        deleted = await client.delete("/documents/omega_sop", headers=_bearer(ACME_API_KEY))
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        assert deleted.json()["deleted_chunk_ids"]
+        assert (
+            await client.delete("/documents/omega_sop", headers=_bearer(ACME_API_KEY))
+        ).status_code == 404

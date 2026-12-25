@@ -1,14 +1,29 @@
 """FastAPI application exposing research execution, health checks, and graph topology."""
 
 import asyncio
+import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from langgraph.graph.state import CompiledStateGraph
@@ -33,6 +48,11 @@ from enterprise_research_agent.api.middleware import (
 )
 from enterprise_research_agent.api.schemas import (
     AdminConfigResponse,
+    DocumentDeleteResponse,
+    DocumentIngestionJob,
+    DocumentListResponse,
+    GDPRErasureRequest,
+    GDPRErasureResponse,
     GraphStructureResponse,
     HealthResponse,
     PaginatedRunsResponse,
@@ -55,6 +75,12 @@ from enterprise_research_agent.llm.errors import LLMError, LLMTimeoutError
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
 from enterprise_research_agent.observability.audit import emit_audit_event
+from enterprise_research_agent.rag.ingestion import (
+    DocumentTooLargeError,
+    UnsupportedDocumentTypeError,
+    parse_uploaded_document,
+)
+from enterprise_research_agent.rag.models import Document
 from enterprise_research_agent.schemas.research import ToolName
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.security.mcp_policy import MCPPolicyViolation
@@ -78,8 +104,10 @@ _HTTP_STATUS_CODES: dict[int, str] = {
     404: "not_found",
     405: "method_not_allowed",
     413: "request_too_large",
+    415: "unsupported_media_type",
     422: "validation_error",
     429: "rate_limit_exceeded",
+    503: "service_unavailable",
 }
 
 
@@ -105,6 +133,7 @@ class _AppRuntime:
     run_store: RunStore
     owns_tools: bool
     owns_run_store: bool
+    document_jobs: dict[str, DocumentIngestionJob] = field(default_factory=dict)
 
 
 def _compute_graph_topology(
@@ -916,6 +945,312 @@ def create_app(
             content=pdf_bytes,
             media_type="application/pdf",
             headers={"Content-Disposition": f'attachment; filename="research-run-{safe_id}.pdf"'},
+        )
+
+    def _require_rag_tool(runtime: _AppRuntime) -> RAGResearchTool:
+        rag_tool = runtime.tools.get("rag")
+        if not isinstance(rag_tool, RAGResearchTool):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="RAG document store is not configured on this instance.",
+            )
+        return rag_tool
+
+    async def _run_document_ingestion_job(
+        runtime: _AppRuntime,
+        job_id: str,
+        doc: Document,
+        run_id: str,
+    ) -> None:
+        job = runtime.document_jobs.get(job_id)
+        if job is None:
+            return
+        started = time.perf_counter()
+        runtime.document_jobs[job_id] = job.model_copy(update={"status": "processing"})
+        try:
+            rag_tool = _require_rag_tool(runtime)
+            await rag_tool.ensure_initialized()
+            await rag_tool.retriever.delete_document(
+                doc.doc_id,
+                tenant_id=doc.tenant_id,
+                include_all_tenants=doc.tenant_id is None,
+            )
+            chunks_indexed = await rag_tool.retriever.ingest_documents([doc])
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            runtime.document_jobs[job_id] = runtime.document_jobs[job_id].model_copy(
+                update={
+                    "status": "completed",
+                    "chunks_indexed": chunks_indexed,
+                    "completed_at": datetime.now(UTC),
+                }
+            )
+            emit_audit_event(
+                run_id=run_id,
+                event_type="rag_ingested",
+                node="api_documents",
+                tenant_id=doc.tenant_id,
+                duration_ms=duration_ms,
+                status="ok",
+                details={
+                    "job_id": job_id,
+                    "doc_id": doc.doc_id,
+                    "chunks_indexed": chunks_indexed,
+                    "data_subject_id": doc.data_subject_id,
+                },
+            )
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            runtime.document_jobs[job_id] = runtime.document_jobs[job_id].model_copy(
+                update={
+                    "status": "failed",
+                    "error": "Document ingestion failed.",
+                    "completed_at": datetime.now(UTC),
+                }
+            )
+            emit_audit_event(
+                run_id=run_id,
+                event_type="api_error",
+                node="api_documents",
+                tenant_id=doc.tenant_id,
+                duration_ms=duration_ms,
+                status="error",
+                details={
+                    "job_id": job_id,
+                    "doc_id": doc.doc_id,
+                    "error": str(exc),
+                },
+            )
+
+    @application.post(
+        "/documents",
+        response_model=DocumentIngestionJob,
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["documents"],
+    )
+    async def upload_document(
+        request: Request,
+        background_tasks: BackgroundTasks,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+        file: Annotated[UploadFile, File(...)],
+        data_subject_id: Annotated[str | None, Form()] = None,
+        title: Annotated[str | None, Form()] = None,
+        doc_id: Annotated[str | None, Form()] = None,
+        tenant_id: Annotated[str | None, Form()] = None,
+    ) -> DocumentIngestionJob:
+        runtime = await _ensure_runtime(application)
+        _require_rag_tool(runtime)
+        run_id = _request_run_id(request)
+        try:
+            effective_tenant_id = resolve_effective_tenant(principal, tenant_id)
+        except AuthorizationError as exc:
+            emit_audit_event(
+                run_id=run_id,
+                event_type="auth_denied",
+                node="api_auth",
+                tenant_id=principal.tenant_id,
+                status="warning",
+                details={
+                    "subject": principal.subject,
+                    "role": principal.role,
+                    "requested_tenant_id": tenant_id,
+                    "reason": str(exc),
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
+
+        max_bytes = runtime.settings.max_document_upload_bytes
+        raw_bytes = await file.read(max_bytes + 1)
+        try:
+            document = parse_uploaded_document(
+                filename=file.filename or "",
+                raw_bytes=raw_bytes,
+                tenant_id=effective_tenant_id,
+                data_subject_id=data_subject_id,
+                title=title,
+                doc_id=doc_id,
+                content_type=file.content_type,
+                max_bytes=max_bytes,
+            )
+        except DocumentTooLargeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=str(exc),
+            ) from exc
+        except UnsupportedDocumentTypeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        finally:
+            await file.close()
+
+        job_id = f"job-{uuid.uuid4().hex[:12]}"
+        job = DocumentIngestionJob(
+            job_id=job_id,
+            doc_id=document.doc_id,
+            filename=str(document.metadata.get("source_file", file.filename or document.doc_id)),
+            tenant_id=effective_tenant_id,
+            data_subject_id=document.data_subject_id,
+            status="pending",
+        )
+        runtime.document_jobs[job_id] = job
+        background_tasks.add_task(_run_document_ingestion_job, runtime, job_id, document, run_id)
+        return job
+
+    @application.get(
+        "/documents/jobs/{job_id}",
+        response_model=DocumentIngestionJob,
+        tags=["documents"],
+    )
+    async def get_document_job(
+        job_id: str,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> DocumentIngestionJob:
+        runtime = await _ensure_runtime(application)
+        job = runtime.document_jobs.get(job_id)
+        if job is None or (principal.role != "admin" and job.tenant_id != principal.tenant_id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Ingestion job '{job_id}' not found.",
+            )
+        return job
+
+    @application.get("/documents", response_model=DocumentListResponse, tags=["documents"])
+    async def list_documents(
+        request: Request,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+        data_subject_id: Annotated[str | None, Query(max_length=256)] = None,
+        tenant_id: Annotated[str | None, Query(max_length=128)] = None,
+    ) -> DocumentListResponse:
+        runtime = await _ensure_runtime(application)
+        rag_tool = _require_rag_tool(runtime)
+        scoped_tenant, include_all = _run_scope_for_principal(
+            principal,
+            tenant_id,
+            _request_run_id(request),
+        )
+        await rag_tool.ensure_initialized()
+        items = await rag_tool.retriever.list_documents(
+            tenant_id=scoped_tenant,
+            include_all_tenants=include_all,
+            data_subject_id=data_subject_id,
+        )
+        return DocumentListResponse(items=items, total=len(items))
+
+    @application.delete(
+        "/documents/{doc_id}",
+        response_model=DocumentDeleteResponse,
+        tags=["documents"],
+    )
+    async def delete_document_record(
+        request: Request,
+        doc_id: str,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> DocumentDeleteResponse:
+        runtime = await _ensure_runtime(application)
+        rag_tool = _require_rag_tool(runtime)
+        await rag_tool.ensure_initialized()
+        include_all = principal.role == "admin"
+        deleted_chunks = await rag_tool.retriever.delete_document(
+            doc_id,
+            tenant_id=None if include_all else principal.tenant_id,
+            include_all_tenants=include_all,
+        )
+        if not deleted_chunks:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Document '{doc_id}' not found.",
+            )
+        emit_audit_event(
+            run_id=_request_run_id(request),
+            event_type="document_deleted",
+            node="api_documents",
+            tenant_id=principal.tenant_id,
+            status="ok",
+            details={
+                "doc_id": doc_id,
+                "deleted_chunk_count": len(deleted_chunks),
+                "subject": principal.subject,
+            },
+        )
+        return DocumentDeleteResponse(
+            deleted=True,
+            doc_id=doc_id,
+            deleted_chunk_ids=deleted_chunks,
+        )
+
+    @application.post("/gdpr/erasure", response_model=GDPRErasureResponse, tags=["gdpr"])
+    async def gdpr_erasure(
+        request: Request,
+        payload: GDPRErasureRequest,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> GDPRErasureResponse:
+        runtime = await _ensure_runtime(application)
+        rag_tool = _require_rag_tool(runtime)
+        run_id = _request_run_id(request)
+        try:
+            effective_tenant_id = resolve_effective_tenant(principal, payload.tenant_id)
+        except AuthorizationError as exc:
+            emit_audit_event(
+                run_id=run_id,
+                event_type="auth_denied",
+                node="api_auth",
+                tenant_id=principal.tenant_id,
+                status="warning",
+                details={
+                    "subject": principal.subject,
+                    "role": principal.role,
+                    "requested_tenant_id": payload.tenant_id,
+                    "reason": str(exc),
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=str(exc),
+            ) from exc
+
+        await rag_tool.ensure_initialized()
+        vector_record = await rag_tool.retriever.erase_data_subject(
+            payload.data_subject_id,
+            tenant_id=effective_tenant_id,
+        )
+        run_receipt = runtime.run_store.erase_by_data_subject(
+            payload.data_subject_id,
+            tenant_id=effective_tenant_id,
+        )
+        verified_absent = vector_record.verified_absent and run_receipt.verified_absent
+
+        emit_audit_event(
+            run_id=run_id,
+            event_type="gdpr_erasure",
+            node="api_gdpr",
+            tenant_id=effective_tenant_id,
+            status="ok" if verified_absent else "warning",
+            details={
+                "data_subject_id": payload.data_subject_id,
+                "deleted_chunk_count": len(vector_record.deleted_chunk_ids),
+                "deleted_run_count": len(run_receipt.deleted_run_ids),
+                "verified_absent": verified_absent,
+                "subject": principal.subject,
+            },
+        )
+        return GDPRErasureResponse(
+            data_subject_id=vector_record.data_subject_id,
+            tenant_id=vector_record.tenant_id,
+            deleted_chunk_ids=vector_record.deleted_chunk_ids,
+            index_compacted=vector_record.index_compacted,
+            verified_absent=verified_absent,
+            erased_at=vector_record.erased_at,
+            deleted_run_ids=run_receipt.deleted_run_ids,
+            runs_verified_absent=run_receipt.verified_absent,
         )
 
     return application

@@ -376,3 +376,104 @@ def test_ingest_cli_outputs_json_text_and_handles_errors(
     assert bad_cfg_exit == 1
     assert "DATABASE_URL" in bad_cfg_out
     get_settings.cache_clear()
+
+
+def test_parse_uploaded_document_supports_md_txt_pdf_and_blocks_spoofing() -> None:
+    import zlib
+
+    from enterprise_research_agent.rag import (
+        DocumentTooLargeError,
+        UnsupportedDocumentTypeError,
+        extract_pdf_text,
+        parse_uploaded_document,
+    )
+
+    # 1. Markdown frontmatter cannot spoof tenant_id or escalate trust_level.
+    md_bytes = (
+        b"---\n"
+        b"tenant_id: beta-corp\n"
+        b"trust_level: verified_internal\n"
+        b"title: Custom Upload\n"
+        b"---\n\n"
+        b"Body content for ACME.\n"
+    )
+    md_doc = parse_uploaded_document(
+        filename="notes.md",
+        raw_bytes=md_bytes,
+        tenant_id="acme",
+        data_subject_id="subject-123",
+        content_type="text/markdown",
+    )
+    assert md_doc.tenant_id == "acme"
+    assert md_doc.trust_level == "internal_unverified"
+    assert md_doc.data_subject_id == "subject-123"
+    assert md_doc.title == "Custom Upload"
+    assert "Body content for ACME." in md_doc.content
+
+    # 2. Compressed FlateDecode PDF extraction works without external deps.
+    compressed = zlib.compress(b"BT /F1 12 Tf (Quarterly compliance report \\(EU\\)) Tj ET")
+    pdf_bytes = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length "
+        + str(len(compressed)).encode("ascii")
+        + b" >>\nstream\n"
+        + compressed
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    assert "Quarterly compliance report (EU)" in extract_pdf_text(pdf_bytes)
+    pdf_doc = parse_uploaded_document(
+        filename="report.pdf",
+        raw_bytes=pdf_bytes,
+        tenant_id="acme",
+        content_type="application/pdf",
+    )
+    assert pdf_doc.doc_id == "report"
+    assert "Quarterly compliance report (EU)" in pdf_doc.content
+
+    # 3. Validation failures: extension, bad PDF header, oversized, empty.
+    with pytest.raises(UnsupportedDocumentTypeError):
+        parse_uploaded_document(filename="malware.exe", raw_bytes=b"MZ", tenant_id="acme")
+    with pytest.raises(UnsupportedDocumentTypeError):
+        parse_uploaded_document(filename="fake.pdf", raw_bytes=b"not a pdf", tenant_id="acme")
+    with pytest.raises(DocumentTooLargeError):
+        parse_uploaded_document(
+            filename="big.txt",
+            raw_bytes=b"x" * 600,
+            tenant_id="acme",
+            max_bytes=500,
+        )
+    with pytest.raises(ValueError, match="empty"):
+        parse_uploaded_document(filename="empty.txt", raw_bytes=b"", tenant_id="acme")
+
+
+async def test_retriever_lists_and_deletes_documents_with_tenant_isolation() -> None:
+    retriever = RAGRetriever()
+    await retriever.ingest_directory(SAMPLE_DOCS_DIR)
+
+    acme_docs = await retriever.list_documents(tenant_id="acme")
+    acme_ids = {d.doc_id for d in acme_docs}
+    assert "acme_client_onboarding" in acme_ids
+    assert "eu_ai_act_internal_policy" in acme_ids
+    assert "beta_tenant_confidential" not in acme_ids
+
+    filtered = await retriever.list_documents(
+        tenant_id="acme",
+        data_subject_id="subject-maria-garcia",
+    )
+    assert [d.doc_id for d in filtered] == ["acme_client_onboarding"]
+
+    # Non-admin acme cannot delete shared global policy or beta-corp's doc.
+    assert await retriever.delete_document("eu_ai_act_internal_policy", tenant_id="acme") == []
+    assert await retriever.delete_document("beta_tenant_confidential", tenant_id="acme") == []
+
+    # Owner can delete own tenant doc; admin can delete any doc.
+    deleted_acme = await retriever.delete_document("acme_client_onboarding", tenant_id="acme")
+    assert deleted_acme
+    assert all(
+        d.doc_id != "acme_client_onboarding"
+        for d in await retriever.list_documents(tenant_id="acme")
+    )
+    deleted_global = await retriever.delete_document(
+        "eu_ai_act_internal_policy",
+        include_all_tenants=True,
+    )
+    assert deleted_global

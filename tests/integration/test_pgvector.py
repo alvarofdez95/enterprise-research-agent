@@ -38,6 +38,9 @@ async def test_pgvector_ingest_query_and_gdpr_erasure_end_to_end() -> None:
 
     retriever = create_rag_retriever(settings)
     assert await retriever.count_chunks() == summary.chunks_indexed
+    acme_docs = await retriever.list_documents(tenant_id="acme")
+    assert any(doc.doc_id == "acme_client_onboarding" for doc in acme_docs)
+    assert all(doc.doc_id != "beta_tenant_confidential" for doc in acme_docs)
 
     acme_hits = await retriever.retrieve(
         "Maria Garcia CNC machinery onboarding",

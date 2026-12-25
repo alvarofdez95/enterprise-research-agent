@@ -7,7 +7,12 @@ from contextlib import contextmanager
 from typing import Any, Protocol, cast, runtime_checkable
 
 from enterprise_research_agent.rag.embeddings import tokenize
-from enterprise_research_agent.rag.models import DocumentChunk, ErasureRecord, ScoredChunk
+from enterprise_research_agent.rag.models import (
+    DocumentChunk,
+    DocumentSummary,
+    ErasureRecord,
+    ScoredChunk,
+)
 from enterprise_research_agent.schemas.research import SourceTrustLevel
 
 
@@ -49,6 +54,26 @@ class VectorStore(Protocol):
 
     async def clear(self) -> int:
         """Delete all stored chunks and vectors, returning the number removed."""
+        ...
+
+    async def list_documents(
+        self,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+        data_subject_id: str | None = None,
+    ) -> list[DocumentSummary]:
+        """List distinct indexed documents visible to the authorized tenant."""
+        ...
+
+    async def delete_document(
+        self,
+        doc_id: str,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+    ) -> list[str]:
+        """Delete all chunks for doc_id belonging to the authorized tenant and return chunk IDs."""
         ...
 
 
@@ -203,6 +228,73 @@ class InMemoryHybridStore:
         )
         self.erasure_audit_log.append(record)
         return record
+
+    async def list_documents(
+        self,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+        data_subject_id: str | None = None,
+    ) -> list[DocumentSummary]:
+        grouped: dict[tuple[str, str | None], list[DocumentChunk]] = {}
+        for chunk in self._chunks.values():
+            if include_all_tenants:
+                if tenant_id is not None and chunk.tenant_id != tenant_id:
+                    continue
+            elif not _is_tenant_visible(chunk, tenant_id):
+                continue
+            if data_subject_id is not None and chunk.data_subject_id != data_subject_id:
+                continue
+            grouped.setdefault((chunk.doc_id, chunk.tenant_id), []).append(chunk)
+
+        summaries: list[DocumentSummary] = []
+        for (doc_id, doc_tenant), chunks in sorted(
+            grouped.items(), key=lambda pair: (pair[0][0], pair[0][1] or "")
+        ):
+            first = sorted(chunks, key=lambda c: c.chunk_index)[0]
+            source_file = first.metadata.get("source_file")
+            summaries.append(
+                DocumentSummary(
+                    doc_id=doc_id,
+                    title=first.title,
+                    tenant_id=doc_tenant,
+                    data_subject_id=first.data_subject_id,
+                    trust_level=first.trust_level,
+                    chunk_count=len(chunks),
+                    source_file=str(source_file) if isinstance(source_file, str) else None,
+                )
+            )
+        return summaries
+
+    async def delete_document(
+        self,
+        doc_id: str,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+    ) -> list[str]:
+        to_delete: list[str] = []
+        for chunk_id, chunk in self._chunks.items():
+            if chunk.doc_id != doc_id:
+                continue
+            if include_all_tenants:
+                if tenant_id is not None and chunk.tenant_id != tenant_id:
+                    continue
+            else:
+                # Non-admin users can delete ONLY documents owned by their exact tenant.
+                if tenant_id is None or chunk.tenant_id != tenant_id:
+                    continue
+            to_delete.append(chunk_id)
+
+        to_delete.sort()
+        if not to_delete:
+            return []
+
+        for chunk_id in to_delete:
+            del self._chunks[chunk_id]
+            self._vectors.pop(chunk_id, None)
+        self._rebuild_inverted_index()
+        return to_delete
 
     def _rebuild_inverted_index(self) -> None:
         rebuilt: dict[str, set[str]] = {}
@@ -451,3 +543,88 @@ class PgVectorStore:
             index_compacted=True,
             verified_absent=remaining == 0,
         )
+
+    async def list_documents(
+        self,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+        data_subject_id: str | None = None,
+    ) -> list[DocumentSummary]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if include_all_tenants:
+            if tenant_id is not None:
+                clauses.append("tenant_id = %s")
+                params.append(tenant_id)
+        elif tenant_id is None:
+            clauses.append("tenant_id IS NULL")
+        else:
+            clauses.append("(tenant_id IS NULL OR tenant_id = %s)")
+            params.append(tenant_id)
+
+        if data_subject_id is not None:
+            clauses.append("data_subject_id = %s")
+            params.append(data_subject_id)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+        SELECT doc_id,
+               tenant_id,
+               MIN(title) AS title,
+               MAX(data_subject_id) AS data_subject_id,
+               MIN(trust_level) AS trust_level,
+               COUNT(*) AS chunk_count,
+               MAX(metadata->>'source_file') AS source_file
+        FROM document_chunks
+        {where_sql}
+        GROUP BY doc_id, tenant_id
+        ORDER BY doc_id, tenant_id NULLS FIRST
+        """
+        with self._connection_scope() as conn, conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            rows = cur.fetchall()
+
+        return [
+            DocumentSummary(
+                doc_id=str(row[0]),
+                tenant_id=row[1],
+                title=str(row[2]),
+                data_subject_id=row[3],
+                trust_level=cast(SourceTrustLevel, str(row[4])),
+                chunk_count=int(row[5]),
+                source_file=str(row[6]) if row[6] is not None else None,
+            )
+            for row in rows
+        ]
+
+    async def delete_document(
+        self,
+        doc_id: str,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+    ) -> list[str]:
+        clauses = ["doc_id = %s"]
+        params: list[Any] = [doc_id]
+        if include_all_tenants:
+            if tenant_id is not None:
+                clauses.append("tenant_id = %s")
+                params.append(tenant_id)
+        else:
+            if tenant_id is None:
+                return []
+            clauses.append("tenant_id = %s")
+            params.append(tenant_id)
+
+        with self._connection_scope() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"DELETE FROM document_chunks WHERE {' AND '.join(clauses)} RETURNING chunk_id",
+                    tuple(params),
+                )
+                deleted_ids = sorted(str(row[0]) for row in cur.fetchall())
+                if deleted_ids:
+                    cur.execute("REINDEX INDEX idx_document_chunks_hnsw")
+            conn.commit()
+        return deleted_ids

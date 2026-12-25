@@ -167,8 +167,16 @@ class BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        max_bytes = self._settings_provider().max_request_body_bytes
+        active_settings = self._settings_provider()
         method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        if method == "POST" and path == "/documents":
+            max_bytes = max(
+                active_settings.max_request_body_bytes,
+                active_settings.max_document_upload_bytes + 65_536,
+            )
+        else:
+            max_bytes = active_settings.max_request_body_bytes
         has_body_header = False
         for name, value in scope.get("headers", ()):
             lower_name = name.lower()
