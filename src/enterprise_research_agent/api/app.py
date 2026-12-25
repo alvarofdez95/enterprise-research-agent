@@ -10,6 +10,7 @@ from typing import Annotated, Any
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from langgraph.graph.state import CompiledStateGraph
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -40,7 +41,11 @@ from enterprise_research_agent.api.schemas import (
     ResearchResponse,
 )
 from enterprise_research_agent.config import Settings, get_settings
-from enterprise_research_agent.graph.builder import build_research_graph, run_research
+from enterprise_research_agent.graph.builder import (
+    build_research_graph,
+    run_research,
+    stream_research,
+)
 from enterprise_research_agent.graph.state import ResearchState
 from enterprise_research_agent.llm.errors import LLMError, LLMTimeoutError
 from enterprise_research_agent.llm.factory import create_llm_client
@@ -533,15 +538,12 @@ def create_app(
         runtime = await _ensure_runtime(application)
         return runtime.graph_topology
 
-    @application.post("/research", response_model=ResearchResponse, tags=["research"])
-    async def research(
-        request: Request,
+    def _authorize_and_rate_limit(
+        runtime: _AppRuntime,
+        run_id: str,
         payload: ResearchRequest,
-        response: Response,
-        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
-    ) -> ResearchResponse:
-        runtime = await _ensure_runtime(application)
-        run_id = _request_run_id(request)
+        principal: AuthPrincipal,
+    ) -> tuple[str | None, dict[str, str]]:
         try:
             effective_tenant_id = resolve_effective_tenant(principal, payload.tenant_id)
         except AuthorizationError as exc:
@@ -590,7 +592,21 @@ def create_app(
                 ),
                 headers=decision.response_headers(),
             )
-        for header_name, header_val in decision.response_headers().items():
+        return effective_tenant_id, decision.response_headers()
+
+    @application.post("/research", response_model=ResearchResponse, tags=["research"])
+    async def research(
+        request: Request,
+        payload: ResearchRequest,
+        response: Response,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> ResearchResponse:
+        runtime = await _ensure_runtime(application)
+        run_id = _request_run_id(request)
+        effective_tenant_id, rl_headers = _authorize_and_rate_limit(
+            runtime, run_id, payload, principal
+        )
+        for header_name, header_val in rl_headers.items():
             response.headers[header_name] = header_val
 
         result = await run_research(
@@ -618,6 +634,44 @@ def create_app(
             errors=result.errors,
             markdown=result.to_markdown() if payload.include_markdown else None,
             audit_trail=result.audit_trail if payload.include_audit_trail else [],
+        )
+
+    @application.post("/research/stream", tags=["research"])
+    async def research_stream(
+        request: Request,
+        payload: ResearchRequest,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> StreamingResponse:
+        runtime = await _ensure_runtime(application)
+        run_id = _request_run_id(request)
+        effective_tenant_id, rl_headers = _authorize_and_rate_limit(
+            runtime, run_id, payload, principal
+        )
+
+        async def _sse_body() -> AsyncIterator[str]:
+            async for event in stream_research(
+                payload.query,
+                llm=runtime.llm,
+                tools=runtime.tools,
+                settings=runtime.settings,
+                tenant_id=effective_tenant_id,
+                budget_guard=runtime.budget_guard,
+                graph=runtime.graph,
+                run_id=run_id,
+                include_markdown=payload.include_markdown,
+                include_audit_trail=payload.include_audit_trail,
+            ):
+                yield event.to_sse()
+
+        sse_headers = {
+            **rl_headers,
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
+        }
+        return StreamingResponse(
+            _sse_body(),
+            media_type="text/event-stream",
+            headers=sse_headers,
         )
 
     return application

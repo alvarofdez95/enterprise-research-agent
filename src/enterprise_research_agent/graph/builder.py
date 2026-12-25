@@ -3,9 +3,11 @@
 import asyncio
 import time
 import uuid
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import AsyncIterator, Mapping
+from datetime import UTC, datetime
+from typing import Any, Literal
 
+import httpx
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
@@ -13,9 +15,16 @@ from pydantic import BaseModel, Field
 
 from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.graph.state import ResearchState, ToolTaskState
+from enterprise_research_agent.llm.errors import LLMError, LLMTimeoutError
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
-from enterprise_research_agent.observability.audit import AuditEvent, emit_audit_event
+from enterprise_research_agent.observability.audit import (
+    AuditEvent,
+    AuditStatus,
+    AuditValue,
+    emit_audit_event,
+    redact_audit_details,
+)
 from enterprise_research_agent.prompts.research import (
     build_repair_messages,
     build_router_messages,
@@ -30,6 +39,8 @@ from enterprise_research_agent.schemas.research import (
     ToolName,
 )
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
+from enterprise_research_agent.security.mcp_policy import MCPPolicyViolation
+from enterprise_research_agent.security.sql_guard import SQLPolicyViolation
 from enterprise_research_agent.services.citations import (
     CitationValidationResult,
     validate_citations,
@@ -39,6 +50,90 @@ from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
 
 MAX_REPAIR_ATTEMPTS = 1
+
+StreamEventType = Literal[
+    "run_started",
+    "router_planned",
+    "tool_executed",
+    "tool_failed",
+    "evidence_fused",
+    "report_token",
+    "report_ready",
+    "report_repaired",
+    "citations_validated",
+    "run_completed",
+    "error",
+]
+
+
+class ResearchStreamEvent(BaseModel):
+    """Server-Sent Event mirroring the AuditEvent contract with optional stage payload."""
+
+    event_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
+    run_id: str = Field(min_length=1)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    event_type: StreamEventType
+    node: str = Field(min_length=1)
+    tenant_id: str | None = None
+    duration_ms: float = Field(default=0.0, ge=0.0)
+    status: AuditStatus = "ok"
+    details: dict[str, AuditValue] = Field(default_factory=dict)
+    data: dict[str, Any] | None = None
+
+    def to_sse(self) -> str:
+        """Serialize as a standards-compliant Server-Sent Event frame."""
+        return f"id: {self.event_id}\nevent: {self.event_type}\ndata: {self.model_dump_json()}\n\n"
+
+
+def _sanitize_stream_message(raw: str, *, fallback: str) -> str:
+    cleaned = " ".join(raw.splitlines()).strip()
+    if not cleaned or "traceback (most recent call last)" in cleaned.lower():
+        return fallback
+    redacted = str(redact_audit_details({"msg": cleaned})["msg"])
+    return redacted[:400]
+
+
+def _classify_stream_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, BudgetExceededError):
+        return (
+            "budget_exceeded",
+            _sanitize_stream_message(str(exc), fallback="Agent execution budget exceeded."),
+        )
+    if isinstance(exc, (LLMTimeoutError, TimeoutError, httpx.TimeoutException)):
+        return ("llm_timeout", "Upstream LLM provider timed out.")
+    if isinstance(exc, LLMError):
+        return ("llm_provider_error", "Upstream LLM provider error.")
+    if isinstance(exc, MCPPolicyViolation):
+        return (
+            "mcp_policy_violation",
+            _sanitize_stream_message(str(exc), fallback="MCP policy violation."),
+        )
+    if isinstance(exc, SQLPolicyViolation):
+        return (
+            "sql_policy_violation",
+            _sanitize_stream_message(str(exc), fallback="SQL policy violation."),
+        )
+    return ("internal_server_error", "An unexpected internal error occurred.")
+
+
+def _stream_event_from_audit(
+    audit: AuditEvent,
+    *,
+    event_type: StreamEventType,
+    data: dict[str, Any] | None = None,
+) -> ResearchStreamEvent:
+    return ResearchStreamEvent(
+        event_id=audit.event_id,
+        run_id=audit.run_id,
+        timestamp=audit.timestamp,
+        event_type=event_type,
+        node=audit.node,
+        tenant_id=audit.tenant_id,
+        duration_ms=audit.duration_ms,
+        status=audit.status,
+        details=dict(audit.details),
+        data=data,
+    )
 
 
 class ResearchRunResult(BaseModel):
@@ -524,3 +619,273 @@ async def run_research(
         total_duration_ms=total_duration_ms,
         audit_trail=[*final_state["audit_trail"], end_event],
     )
+
+
+async def stream_research(
+    query: str,
+    *,
+    llm: LLMClient | None = None,
+    tools: Mapping[ToolName, ResearchTool] | None = None,
+    settings: Settings | None = None,
+    tenant_id: str | None = None,
+    budget_guard: BudgetGuard | None = None,
+    graph: CompiledStateGraph[ResearchState, None, Any, Any] | None = None,
+    run_id: str | None = None,
+    include_markdown: bool = True,
+    include_audit_trail: bool = True,
+) -> AsyncIterator[ResearchStreamEvent]:
+    """Stream graph progress events mirroring the AuditEvent contract via LangGraph astream."""
+    active_settings = settings or get_settings()
+    active_llm = llm or create_llm_client(active_settings)
+    active_guard = budget_guard or BudgetGuard(
+        max_steps=active_settings.max_agent_steps,
+        max_tokens=active_settings.max_tokens_budget,
+        max_tool_calls=active_settings.max_tools_per_query,
+    )
+
+    owns_tools = graph is None and tools is None
+    active_tools: Mapping[ToolName, ResearchTool] | None = tools
+    if graph is not None:
+        compiled_graph = graph
+    else:
+        if active_tools is None:
+            active_tools = create_tool_registry(active_settings, llm=active_llm)
+        compiled_graph = build_research_graph(
+            llm=active_llm,
+            tools=active_tools,
+            max_tools_per_query=active_settings.max_tools_per_query,
+            budget_guard=active_guard,
+            tool_timeout_seconds=active_settings.tool_timeout_seconds,
+            synthesis_max_tokens=active_settings.synthesis_max_tokens,
+        )
+
+    active_run_id = run_id or uuid.uuid4().hex[:12]
+    started = time.perf_counter()
+    start_event = emit_audit_event(
+        run_id=active_run_id,
+        event_type="run_started",
+        node="orchestrator",
+        tenant_id=tenant_id,
+        details={
+            "llm_provider": active_llm.provider,
+            "llm_model": active_llm.model,
+            "max_steps": active_guard.max_steps,
+            "max_tool_calls": active_guard.max_tool_calls,
+            "max_tokens": active_guard.max_tokens,
+        },
+    )
+
+    initial_state: ResearchState = {
+        "run_id": active_run_id,
+        "query": query,
+        "tenant_id": tenant_id,
+        "plan": None,
+        "raw_evidence": [],
+        "fused_evidence": [],
+        "report": None,
+        "citation_validation": None,
+        "usage": [],
+        "errors": [],
+        "steps_executed": 0,
+        "tool_calls_executed": 0,
+        "repair_attempts": 0,
+        "audit_trail": [start_event],
+    }
+
+    plan: ResearchPlan | None = None
+    fused_evidence: list[Evidence] = []
+    report: ResearchReport | None = None
+    validation: CitationValidationResult | None = None
+    usage: list[LLMUsage] = []
+    errors: list[str] = []
+    steps_executed = 0
+    tool_calls_executed = 0
+    repair_attempts = 0
+    audit_trail: list[AuditEvent] = [start_event]
+
+    try:
+        yield _stream_event_from_audit(start_event, event_type="run_started")
+
+        async for chunk in compiled_graph.astream(initial_state, stream_mode="updates"):
+            if not isinstance(chunk, Mapping):
+                continue
+            for node_name, update in chunk.items():
+                if not isinstance(update, Mapping):
+                    continue
+
+                if "plan" in update and isinstance(update["plan"], ResearchPlan):
+                    plan = update["plan"]
+                if "fused_evidence" in update and isinstance(update["fused_evidence"], list):
+                    fused_evidence = list(update["fused_evidence"])
+                if "report" in update and isinstance(update["report"], ResearchReport):
+                    report = update["report"]
+                if "citation_validation" in update and isinstance(
+                    update["citation_validation"], CitationValidationResult
+                ):
+                    validation = update["citation_validation"]
+                if "usage" in update and isinstance(update["usage"], list):
+                    usage.extend(update["usage"])
+                if "errors" in update and isinstance(update["errors"], list):
+                    errors.extend(update["errors"])
+                if "steps_executed" in update and isinstance(update["steps_executed"], int):
+                    steps_executed += update["steps_executed"]
+                if "tool_calls_executed" in update and isinstance(
+                    update["tool_calls_executed"], int
+                ):
+                    tool_calls_executed += update["tool_calls_executed"]
+                if "repair_attempts" in update and isinstance(update["repair_attempts"], int):
+                    repair_attempts = update["repair_attempts"]
+
+                node_audits = update.get("audit_trail")
+                if not isinstance(node_audits, list):
+                    continue
+                for audit in node_audits:
+                    if not isinstance(audit, AuditEvent):
+                        continue
+                    audit_trail.append(audit)
+
+                    if node_name == "router" and plan is not None:
+                        yield _stream_event_from_audit(
+                            audit,
+                            event_type="router_planned",
+                            data={"plan": plan.model_dump(mode="json")},
+                        )
+                    elif node_name == "execute_tool":
+                        tool_event_type: StreamEventType = (
+                            "tool_failed" if audit.event_type == "tool_failed" else "tool_executed"
+                        )
+                        yield _stream_event_from_audit(
+                            audit,
+                            event_type=tool_event_type,
+                            data=dict(audit.details),
+                        )
+                    elif node_name == "fuse_evidence":
+                        yield _stream_event_from_audit(
+                            audit,
+                            event_type="evidence_fused",
+                            data={
+                                "evidence": [ev.model_dump(mode="json") for ev in fused_evidence]
+                            },
+                        )
+                    elif node_name == "synthesize" and report is not None:
+                        yield _stream_event_from_audit(
+                            audit,
+                            event_type="report_ready",
+                            data={"report": report.model_dump(mode="json")},
+                        )
+                    elif node_name == "repair_report" and report is not None:
+                        yield _stream_event_from_audit(
+                            audit,
+                            event_type="report_repaired",
+                            data={
+                                "report": report.model_dump(mode="json"),
+                                "attempt": repair_attempts,
+                            },
+                        )
+                    elif node_name == "validate_citations" and validation is not None:
+                        yield _stream_event_from_audit(
+                            audit,
+                            event_type="citations_validated",
+                            data={"citation_validation": validation.model_dump(mode="json")},
+                        )
+
+        if plan is None or report is None or validation is None:
+            raise RuntimeError("Research graph terminated without producing complete artifacts.")
+
+        total_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        end_event = emit_audit_event(
+            run_id=active_run_id,
+            event_type="run_completed",
+            node="orchestrator",
+            tenant_id=tenant_id,
+            duration_ms=total_duration_ms,
+            status="ok" if validation.is_valid and not errors else "warning",
+            details={
+                "steps_executed": steps_executed,
+                "tool_calls_executed": tool_calls_executed,
+                "repair_attempts": repair_attempts,
+                "total_tokens": sum(u.total_tokens for u in usage),
+                "error_count": len(errors),
+            },
+        )
+        audit_trail.append(end_event)
+
+        result = ResearchRunResult(
+            run_id=active_run_id,
+            query=query,
+            plan=plan,
+            evidence=fused_evidence,
+            report=report,
+            citation_validation=validation,
+            usage=usage,
+            errors=errors,
+            steps_executed=steps_executed,
+            tool_calls_executed=tool_calls_executed,
+            repair_attempts=repair_attempts,
+            total_duration_ms=total_duration_ms,
+            audit_trail=audit_trail,
+        )
+
+        result_payload: dict[str, Any] = {
+            "run_id": result.run_id,
+            "query": result.query,
+            "plan": result.plan.model_dump(mode="json"),
+            "evidence": [ev.model_dump(mode="json") for ev in result.evidence],
+            "report": result.report.model_dump(mode="json"),
+            "citation_validation": result.citation_validation.model_dump(mode="json"),
+            "total_tokens": result.total_tokens,
+            "steps_executed": result.steps_executed,
+            "tool_calls_executed": result.tool_calls_executed,
+            "total_duration_ms": result.total_duration_ms,
+            "errors": list(result.errors),
+            "markdown": result.to_markdown() if include_markdown else None,
+            "audit_trail": (
+                [ev.model_dump(mode="json") for ev in result.audit_trail]
+                if include_audit_trail
+                else []
+            ),
+        }
+        yield _stream_event_from_audit(
+            end_event,
+            event_type="run_completed",
+            data={"result": result_payload},
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        code, safe_message = _classify_stream_error(exc)
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        err_audit = emit_audit_event(
+            run_id=active_run_id,
+            event_type="budget_exceeded" if isinstance(exc, BudgetExceededError) else "api_error",
+            node="orchestrator",
+            tenant_id=tenant_id,
+            duration_ms=elapsed_ms,
+            status="error",
+            details={
+                "code": code,
+                "exception_type": type(exc).__name__,
+                "error": str(exc),
+            },
+        )
+        yield ResearchStreamEvent(
+            event_id=err_audit.event_id,
+            run_id=active_run_id,
+            timestamp=err_audit.timestamp,
+            event_type="error",
+            node="orchestrator",
+            tenant_id=tenant_id,
+            duration_ms=err_audit.duration_ms,
+            status="error",
+            details={"code": code, "message": safe_message},
+            data={
+                "error": {
+                    "code": code,
+                    "message": safe_message,
+                    "run_id": active_run_id,
+                }
+            },
+        )
+    finally:
+        if owns_tools and active_tools is not None:
+            close_tool_registry(active_tools)
