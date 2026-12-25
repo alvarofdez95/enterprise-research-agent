@@ -52,9 +52,30 @@ class ResearchResponse(BaseModel):
 
 
 class HealthResponse(BaseModel):
-    """Redacted readiness response returned by GET /health."""
+    """Minimal public liveness response returned by GET /health."""
 
     status: Literal["ok"] = "ok"
+    version: str
+
+
+class ReadinessCheck(BaseModel):
+    """Status of a single runtime dependency checked by GET /ready."""
+
+    status: Literal["ok", "error"]
+    detail: str | None = None
+
+
+class ReadinessResponse(BaseModel):
+    """Readiness probe returned by GET /ready checking LLM, database, and MCP."""
+
+    status: Literal["ready", "not_ready"]
+    version: str
+    checks: dict[str, ReadinessCheck]
+
+
+class AdminConfigResponse(BaseModel):
+    """Authenticated admin-only redacted configuration snapshot."""
+
     version: str
     config: dict[str, object]
 

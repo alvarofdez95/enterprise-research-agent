@@ -150,6 +150,12 @@ class SafeSQLTool:
         if self._owns_connection:
             self._connection.close()
 
+    def ping(self) -> bool:
+        """Verify the read-only SQLite connection responds to a lightweight probe."""
+        cursor = self._connection.execute("SELECT 1")
+        row = cursor.fetchone()
+        return row is not None and int(row[0]) == 1
+
     def _plan_sql(self, query: str) -> tuple[str, str]:
         """Map natural-language business queries onto parameterized, tenant-scoped SQL queries."""
         normalized = query.lower()

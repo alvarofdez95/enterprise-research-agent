@@ -31,8 +31,11 @@ from enterprise_research_agent.api.middleware import (
     build_error_response,
 )
 from enterprise_research_agent.api.schemas import (
+    AdminConfigResponse,
     GraphStructureResponse,
     HealthResponse,
+    ReadinessCheck,
+    ReadinessResponse,
     ResearchRequest,
     ResearchResponse,
 )
@@ -47,9 +50,11 @@ from enterprise_research_agent.schemas.research import ToolName
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.security.mcp_policy import MCPPolicyViolation
 from enterprise_research_agent.security.sql_guard import SQLPolicyViolation
+from enterprise_research_agent.tools.mcp import MCPResearchTool
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.rag import RAGResearchTool
 from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
+from enterprise_research_agent.tools.sql import SafeSQLTool
 
 _HTTP_STATUS_CODES: dict[int, str] = {
     400: "bad_request",
@@ -378,11 +383,94 @@ def create_app(
 
     @application.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:
-        active = _active_settings()
         return HealthResponse(
             status="ok",
             version=__version__,
-            config=active.public_summary(),
+        )
+
+    @application.get("/ready", response_model=ReadinessResponse, tags=["system"])
+    async def ready(response: Response) -> ReadinessResponse:
+        try:
+            runtime = await _ensure_runtime(application)
+        except Exception:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            return ReadinessResponse(
+                status="not_ready",
+                version=__version__,
+                checks={
+                    "llm": ReadinessCheck(status="error", detail="Runtime initialization failed."),
+                    "database": ReadinessCheck(
+                        status="error", detail="Runtime initialization failed."
+                    ),
+                    "mcp": ReadinessCheck(status="error", detail="Runtime initialization failed."),
+                },
+            )
+
+        checks: dict[str, ReadinessCheck] = {}
+
+        # 1. LLM configuration check (no external paid call during probe)
+        llm_provider = getattr(runtime.llm, "provider", "")
+        llm_model = getattr(runtime.llm, "model", "")
+        llm_creds_ok = (
+            runtime.settings.llm_provider != "anthropic" or runtime.settings.anthropic_api_key
+        ) and (runtime.settings.llm_provider != "openai" or runtime.settings.openai_api_key)
+        if llm_provider and llm_model and llm_creds_ok:
+            checks["llm"] = ReadinessCheck(status="ok", detail="configured")
+        else:
+            checks["llm"] = ReadinessCheck(status="error", detail="LLM provider not configured.")
+
+        # 2. Database check (SQLite read-only probe and pgvector store probe when active)
+        db_ok = True
+        db_detail = "reachable"
+        sql_tool = runtime.tools.get("sql_query")
+        if isinstance(sql_tool, SafeSQLTool):
+            try:
+                if not sql_tool.ping():
+                    db_ok = False
+                    db_detail = "SQL database check failed."
+            except Exception:
+                db_ok = False
+                db_detail = "SQL database unavailable."
+
+        if db_ok and runtime.settings.retriever_backend == "pgvector":
+            rag_tool = runtime.tools.get("rag")
+            if isinstance(rag_tool, RAGResearchTool):
+                try:
+                    async with asyncio.timeout(3.0):
+                        await rag_tool.retriever.count_chunks()
+                except Exception:
+                    db_ok = False
+                    db_detail = "pgvector database unavailable."
+        elif db_ok and not isinstance(sql_tool, SafeSQLTool):
+            db_detail = "in-memory backend ready"
+
+        checks["database"] = ReadinessCheck(
+            status="ok" if db_ok else "error",
+            detail=db_detail,
+        )
+
+        # 3. MCP check (verify backend lists available tools within timeout)
+        mcp_tool = runtime.tools.get("mcp")
+        if isinstance(mcp_tool, MCPResearchTool):
+            try:
+                async with asyncio.timeout(3.0):
+                    discovered = await mcp_tool.backend.list_tools()
+                if discovered:
+                    checks["mcp"] = ReadinessCheck(status="ok", detail="reachable")
+                else:
+                    checks["mcp"] = ReadinessCheck(status="error", detail="No MCP tools available.")
+            except Exception:
+                checks["mcp"] = ReadinessCheck(status="error", detail="MCP backend unavailable.")
+        else:
+            checks["mcp"] = ReadinessCheck(status="ok", detail="configured")
+
+        all_ok = all(item.status == "ok" for item in checks.values())
+        if not all_ok:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return ReadinessResponse(
+            status="ready" if all_ok else "not_ready",
+            version=__version__,
+            checks=checks,
         )
 
     async def _require_principal(
@@ -405,6 +493,40 @@ def create_app(
                 detail=str(exc),
                 headers={"WWW-Authenticate": "Bearer"},
             ) from exc
+
+    async def _require_admin_principal(
+        request: Request,
+        principal: Annotated[AuthPrincipal, Depends(_require_principal)],
+    ) -> AuthPrincipal:
+        if principal.role != "admin":
+            emit_audit_event(
+                run_id=_request_run_id(request),
+                event_type="auth_denied",
+                node="api_auth",
+                tenant_id=principal.tenant_id,
+                status="warning",
+                details={
+                    "subject": principal.subject,
+                    "role": principal.role,
+                    "reason": "Admin role required.",
+                },
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin role required.",
+            )
+        return principal
+
+    @application.get("/admin/config", response_model=AdminConfigResponse, tags=["admin"])
+    async def admin_config(
+        principal: Annotated[AuthPrincipal, Depends(_require_admin_principal)],
+    ) -> AdminConfigResponse:
+        del principal
+        runtime = await _ensure_runtime(application)
+        return AdminConfigResponse(
+            version=__version__,
+            config=runtime.settings.public_summary(),
+        )
 
     @application.get("/graph", response_model=GraphStructureResponse, tags=["system"])
     async def graph_topology() -> GraphStructureResponse:
