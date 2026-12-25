@@ -256,6 +256,7 @@ def create_app(
             active_guard = budget_guard or BudgetGuard(
                 max_steps=active_settings.max_agent_steps,
                 max_tokens=active_settings.max_tokens_budget,
+                max_tool_calls=active_settings.max_tools_per_query,
             )
             active_auth = auth_service or AuthService.from_settings(active_settings)
             active_limiter = rate_limiter or TenantRateLimiter(
@@ -490,6 +491,7 @@ def create_app(
             citation_validation=result.citation_validation,
             total_tokens=result.total_tokens,
             steps_executed=result.steps_executed,
+            tool_calls_executed=result.tool_calls_executed,
             total_duration_ms=result.total_duration_ms,
             errors=result.errors,
             markdown=result.to_markdown() if payload.include_markdown else None,

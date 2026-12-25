@@ -21,6 +21,7 @@ from enterprise_research_agent.schemas import (
     StructuredResult,
     ToolName,
 )
+from enterprise_research_agent.security import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.tools import (
     ResearchTool,
     StubResearchTool,
@@ -86,7 +87,8 @@ async def test_graph_runs_multisource_tools_in_parallel_and_validates_citations(
     assert result.citation_validation.is_valid is True
     assert result.errors == []
     assert result.total_tokens > 0
-    assert result.steps_executed == 7  # router + 3 parallel tools + fuse + synthesize + validate
+    assert result.steps_executed == 4  # router + fuse + synthesize + validate
+    assert result.tool_calls_executed == 3  # 3 parallel tool invocations
 
 
 async def test_graph_handles_partial_tool_failure_and_unregistered_tool_gracefully() -> None:
@@ -307,3 +309,49 @@ async def test_graph_uses_synthesis_max_tokens_setting() -> None:
     )
 
     assert seen_max_tokens[ResearchReport] == 6144
+
+
+async def test_graph_high_max_tools_per_query_does_not_exhaust_step_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_TOOLS_PER_QUERY", "6")
+    settings = Settings()
+    assert settings.max_tools_per_query == 6
+
+    all_tools_plan = ResearchPlan(
+        query="Cross-source research across all providers",
+        tools=["sql_query", "web_search", "rag", "mcp"],
+        reasoning="Fan out across all four registered sources.",
+    )
+
+    result = await run_research(
+        "Cross-source research across all providers",
+        llm=MockLLM(structured_responses={ResearchPlan: all_tools_plan}),
+        tools=create_stub_tool_registry(),
+        settings=settings,
+    )
+
+    assert result.steps_executed == 4
+    assert result.tool_calls_executed == 4
+    assert len(result.evidence) == 4
+    assert result.citation_validation.is_valid is True
+
+    # Even with the tightest valid sequential step budget (4), parallel fan-out still succeeds.
+    tight_result = await run_research(
+        "Cross-source research across all providers",
+        llm=MockLLM(structured_responses={ResearchPlan: all_tools_plan}),
+        tools=create_stub_tool_registry(),
+        settings=Settings(max_tools_per_query=6, max_agent_steps=4),
+    )
+    assert tight_result.steps_executed == 4
+    assert tight_result.tool_calls_executed == 4
+
+    # Tool call budget remains enforced separately when explicitly tighter than selected tools.
+    with pytest.raises(BudgetExceededError, match="Tool call budget"):
+        await run_research(
+            "Cross-source research across all providers",
+            llm=MockLLM(structured_responses={ResearchPlan: all_tools_plan}),
+            tools=create_stub_tool_registry(),
+            settings=settings,
+            budget_guard=BudgetGuard(max_steps=8, max_tokens=16_000, max_tool_calls=2),
+        )

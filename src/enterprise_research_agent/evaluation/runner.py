@@ -73,6 +73,7 @@ async def evaluate_dataset(
     active_guard = BudgetGuard(
         max_steps=active_settings.max_agent_steps,
         max_tokens=active_settings.max_tokens_budget,
+        max_tool_calls=active_settings.max_tools_per_query,
     )
     compiled_graph = build_research_graph(
         llm=active_llm,
