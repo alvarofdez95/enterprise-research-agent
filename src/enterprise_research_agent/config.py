@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     max_agent_steps: int = Field(default=8, ge=1, le=50)
     max_tools_per_query: int = Field(default=4, ge=1, le=10)
     max_tokens_budget: int = Field(default=16_000, ge=500, le=500_000)
+    synthesis_max_tokens: int = Field(default=4096, ge=256, le=32_768)
+    llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    tool_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     web_search_results: int = Field(default=5, ge=1, le=20)
     rag_top_k: int = Field(default=5, ge=1, le=20)
 
@@ -154,6 +158,10 @@ class Settings(BaseSettings):
             "max_agent_steps": self.max_agent_steps,
             "max_tools_per_query": self.max_tools_per_query,
             "max_tokens_budget": self.max_tokens_budget,
+            "synthesis_max_tokens": self.synthesis_max_tokens,
+            "llm_timeout_seconds": self.llm_timeout_seconds,
+            "llm_max_retries": self.llm_max_retries,
+            "tool_timeout_seconds": self.tool_timeout_seconds,
             "rag_top_k": self.rag_top_k,
             "web_search_results": self.web_search_results,
             "cors_allowed_origins": list(self.cors_allowed_origins),

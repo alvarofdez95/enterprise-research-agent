@@ -1,15 +1,18 @@
 """Anthropic Claude adapter implementing LLMClient via forced tool-use structured outputs."""
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 from enterprise_research_agent.llm.errors import (
     LLMConfigurationError,
+    LLMOutputTruncatedError,
     LLMProviderDependencyError,
     LLMStructuredOutputError,
 )
+from enterprise_research_agent.llm.resilience import invoke_with_resilience
 from enterprise_research_agent.schemas.llm import LLMMessage, LLMUsage, StructuredResult, TextResult
 
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -39,9 +42,17 @@ class AnthropicLLM:
         api_key: str | None = None,
         model: str = "claude-sonnet-4-6",
         client: Any | None = None,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        backoff_base_seconds: float = 0.25,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.provider = "anthropic"
         self.model = model
+        self._timeout_seconds = timeout_seconds
+        self._max_retries = max_retries
+        self._backoff_base_seconds = backoff_base_seconds
+        self._sleep_fn = sleep_fn
         if client is not None:
             self._client: Any = client
             return
@@ -56,7 +67,25 @@ class AnthropicLLM:
                 "The 'anthropic' package is not installed. Run: uv sync --extra anthropic"
             ) from exc
 
-        self._client = anthropic.AsyncAnthropic(api_key=api_key)
+        self._client = anthropic.AsyncAnthropic(api_key=api_key, max_retries=0)
+
+    async def _create_message(self, kwargs: dict[str, Any]) -> Any:
+        return await invoke_with_resilience(
+            lambda: self._client.messages.create(**kwargs),
+            provider=self.provider,
+            timeout_seconds=self._timeout_seconds,
+            max_retries=self._max_retries,
+            backoff_base_seconds=self._backoff_base_seconds,
+            sleep_fn=self._sleep_fn,
+        )
+
+    @staticmethod
+    def _check_not_truncated(response: Any, *, max_tokens: int) -> None:
+        if getattr(response, "stop_reason", None) == "max_tokens":
+            raise LLMOutputTruncatedError(
+                f"Anthropic response was truncated (stop_reason='max_tokens', "
+                f"max_tokens={max_tokens}). Increase SYNTHESIS_MAX_TOKENS or max_tokens."
+            )
 
     async def generate_text(
         self,
@@ -75,7 +104,8 @@ class AnthropicLLM:
         if system_prompt is not None:
             kwargs["system"] = system_prompt
 
-        response = await self._client.messages.create(**kwargs)
+        response = await self._create_message(kwargs)
+        self._check_not_truncated(response, max_tokens=max_tokens)
         text_parts = [
             block.text for block in response.content if getattr(block, "type", None) == "text"
         ]
@@ -109,7 +139,8 @@ class AnthropicLLM:
         if system_prompt is not None:
             kwargs["system"] = system_prompt
 
-        response = await self._client.messages.create(**kwargs)
+        response = await self._create_message(kwargs)
+        self._check_not_truncated(response, max_tokens=max_tokens)
         tool_block = next(
             (
                 block

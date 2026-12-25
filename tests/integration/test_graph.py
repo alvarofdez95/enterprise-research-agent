@@ -2,9 +2,11 @@
 
 import asyncio
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from enterprise_research_agent.config import Settings
 from enterprise_research_agent.graph import build_research_graph, run_research
@@ -13,8 +15,10 @@ from enterprise_research_agent.llm import MockLLM
 from enterprise_research_agent.schemas import (
     Citation,
     Evidence,
+    LLMMessage,
     ResearchPlan,
     ResearchReport,
+    StructuredResult,
     ToolName,
 )
 from enterprise_research_agent.tools import (
@@ -243,3 +247,63 @@ async def test_run_research_reuses_precompiled_graph_without_rebuilding_tools(
     assert first.citation_validation.is_valid is True
     assert second.citation_validation.is_valid is True
     assert first.run_id != second.run_id
+
+
+async def test_graph_times_out_slow_tool_and_completes_with_other_sources() -> None:
+    tools: dict[ToolName, ResearchTool] = {
+        "sql_query": _DelayedTool("sql_query", 0.3, "sql:slow"),
+        "rag": _DelayedTool("rag", 0.01, "doc:fast"),
+    }
+    plan = ResearchPlan(
+        query="Sales and internal docs",
+        tools=["sql_query", "rag"],
+        reasoning="Query SQL and RAG in parallel.",
+    )
+
+    result = await run_research(
+        "Sales and internal docs",
+        llm=MockLLM(structured_responses={ResearchPlan: plan}),
+        tools=tools,
+        settings=Settings(tool_timeout_seconds=0.05),
+    )
+
+    assert len(result.evidence) == 1
+    assert result.evidence[0].source_type == "rag"
+    assert any("sql_query" in err and "timed out" in err for err in result.errors)
+    assert any(
+        ev.event_type == "tool_failed"
+        and ev.details.get("tool") == "sql_query"
+        and ev.details.get("timed_out") is True
+        for ev in result.audit_trail
+    )
+    assert result.citation_validation.is_valid is True
+
+
+async def test_graph_uses_synthesis_max_tokens_setting() -> None:
+    seen_max_tokens: dict[type[BaseModel], int] = {}
+
+    class _SpyMockLLM(MockLLM):
+        async def generate_structured[TModel: BaseModel](
+            self,
+            messages: Sequence[LLMMessage],
+            schema: type[TModel],
+            *,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+        ) -> StructuredResult[TModel]:
+            seen_max_tokens[schema] = max_tokens
+            return await super().generate_structured(
+                messages,
+                schema,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+    await run_research(
+        "Resume documentos internos",
+        llm=_SpyMockLLM(),
+        tools=create_stub_tool_registry(),
+        settings=Settings(synthesis_max_tokens=6144),
+    )
+
+    assert seen_max_tokens[ResearchReport] == 6144
