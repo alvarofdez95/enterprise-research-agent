@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 
 import { useAuth } from "../auth/useAuth";
 
@@ -19,11 +20,21 @@ export function WorkspaceHomePage() {
   return (
     <div className="space-y-6">
       <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-        <h1 className="text-xl font-semibold text-slate-900">Research Console</h1>
-        <p className="mt-1 text-sm text-slate-600">
-          Authenticated session active in memory
-          {session?.subject ? ` for ${session.subject}` : ""}. OpenAPI-typed client connected.
-        </p>
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h1 className="text-xl font-semibold text-slate-900">Research Console</h1>
+            <p className="mt-1 text-sm text-slate-600">
+              Authenticated session active in memory
+              {session?.subject ? ` for ${session.subject}` : ""}. OpenAPI-typed client connected.
+            </p>
+          </div>
+          <Link
+            to="/research"
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
+          >
+            New live research
+          </Link>
+        </div>
 
         <div className="mt-5 grid gap-4 sm:grid-cols-3">
           {readyQuery.isSuccess ? (

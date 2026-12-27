@@ -6,6 +6,7 @@ import { AuthProvider } from "./auth/AuthContext";
 import { useAuth } from "./auth/useAuth";
 import { AppShell } from "./components/AppShell";
 import { LoginPage } from "./pages/LoginPage";
+import { ResearchPage } from "./pages/ResearchPage";
 import { WorkspaceHomePage } from "./pages/WorkspaceHomePage";
 
 function RequireAuth({ children }: { children: ReactNode }) {
@@ -30,6 +31,7 @@ export function AppRoutes() {
         }
       >
         <Route path="/" element={<WorkspaceHomePage />} />
+        <Route path="/research" element={<ResearchPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

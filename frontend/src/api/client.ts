@@ -1,6 +1,11 @@
 import createClient, { type Middleware } from "openapi-fetch";
 
+import { ApiClientError, parseApiError, type ApiErrorEnvelope } from "./errors";
 import type { components, paths } from "./schema";
+import { streamResearchRequest, type ResearchStreamEvent } from "./stream";
+
+export { ApiClientError, parseApiError };
+export type { ApiErrorEnvelope };
 
 export type HealthResponse = components["schemas"]["HealthResponse"];
 export type ReadinessResponse = components["schemas"]["ReadinessResponse"];
@@ -9,6 +14,9 @@ export type GraphStructureResponse = components["schemas"]["GraphStructureRespon
 export type PaginatedRunsResponse = components["schemas"]["PaginatedRunsResponse"];
 export type ResearchRequest = components["schemas"]["ResearchRequest"];
 export type ResearchResponse = components["schemas"]["ResearchResponse"];
+export type ResearchPlan = components["schemas"]["ResearchPlan"];
+export type ResearchReport = components["schemas"]["ResearchReport"];
+export type ToolName = ResearchPlan["tools"][number];
 export type RunDetailResponse = components["schemas"]["RunDetailResponse"];
 export type AuditEvent = components["schemas"]["AuditEvent"];
 export type Evidence = components["schemas"]["Evidence"];
@@ -17,62 +25,10 @@ export type DocumentListResponse = components["schemas"]["DocumentListResponse"]
 export type DocumentIngestionJob = components["schemas"]["DocumentIngestionJob"];
 export type GDPRErasureResponse = components["schemas"]["GDPRErasureResponse"];
 
-export interface ApiErrorEnvelope {
-  error?: {
-    code?: string;
-    message?: string;
-    run_id?: string;
-  };
-  detail?: string;
-}
-
-export class ApiClientError extends Error {
-  readonly status: number;
-  readonly code: string;
-  readonly runId: string | null;
-
-  constructor(status: number, code: string, message: string, runId: string | null = null) {
-    super(message);
-    this.name = "ApiClientError";
-    this.status = status;
-    this.code = code;
-    this.runId = runId;
-  }
-}
-
 export function getApiBaseUrl(override?: string): string {
   const raw = override ?? import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
   const trimmed = raw.trim();
   return trimmed ? trimmed.replace(/\/+$/, "") : "http://127.0.0.1:8000";
-}
-
-export function parseApiError(
-  status: number,
-  body: unknown,
-  fallbackMessage = "Request failed.",
-): ApiClientError {
-  if (body && typeof body === "object") {
-    const envelope = body as ApiErrorEnvelope;
-    if (envelope.error && typeof envelope.error === "object") {
-      const code =
-        typeof envelope.error.code === "string" && envelope.error.code
-          ? envelope.error.code
-          : `http_${status}`;
-      const message =
-        typeof envelope.error.message === "string" && envelope.error.message
-          ? envelope.error.message
-          : fallbackMessage;
-      const runId =
-        typeof envelope.error.run_id === "string" && envelope.error.run_id
-          ? envelope.error.run_id
-          : null;
-      return new ApiClientError(status, code, message, runId);
-    }
-    if (typeof envelope.detail === "string" && envelope.detail) {
-      return new ApiClientError(status, `http_${status}`, envelope.detail, null);
-    }
-  }
-  return new ApiClientError(status, `http_${status}`, fallbackMessage, null);
 }
 
 export interface EnterpriseApiClient {
@@ -88,6 +44,13 @@ export interface EnterpriseApiClient {
   }) => Promise<PaginatedRunsResponse>;
   getAdminConfig: () => Promise<AdminConfigResponse>;
   verifyToken: (token: string) => Promise<void>;
+  streamResearch: (
+    request: ResearchRequest,
+    options: {
+      signal?: AbortSignal;
+      onEvent: (event: ResearchStreamEvent) => void;
+    },
+  ) => Promise<ResearchResponse>;
 }
 
 export function createApiClient(
@@ -187,6 +150,16 @@ export function createApiClient(
             : "Failed to verify credential against the API.",
         );
       }
+    },
+
+    async streamResearch(request, options): Promise<ResearchResponse> {
+      return streamResearchRequest({
+        baseUrl,
+        token: getToken(),
+        request,
+        signal: options.signal,
+        onEvent: options.onEvent,
+      });
     },
   };
 }
