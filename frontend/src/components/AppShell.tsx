@@ -22,7 +22,7 @@ export function AppShell() {
               </div>
             </div>
 
-            <nav aria-label="Main navigation" className="hidden items-center gap-1 sm:flex">
+            <nav aria-label="Main navigation" className="flex items-center gap-1">
               <NavLink
                 to="/"
                 end
@@ -35,6 +35,18 @@ export function AppShell() {
                 }
               >
                 Workspace
+              </NavLink>
+              <NavLink
+                to="/research"
+                className={({ isActive }) =>
+                  `rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                    isActive
+                      ? "bg-indigo-50 text-indigo-700"
+                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                  }`
+                }
+              >
+                Research
               </NavLink>
             </nav>
           </div>
