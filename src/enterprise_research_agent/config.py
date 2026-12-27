@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     rate_limit_requests_per_window: int = Field(default=60, ge=1, le=100_000)
     rate_limit_window_seconds: int = Field(default=60, ge=1, le=3_600)
     max_request_body_bytes: int = Field(default=65_536, ge=256, le=10_485_760)
+    max_document_upload_bytes: int = Field(default=5_242_880, ge=256, le=52_428_800)
 
     # Operational and safety guardrails
     max_agent_steps: int = Field(default=8, ge=1, le=50)
@@ -182,6 +183,7 @@ class Settings(BaseSettings):
             "rate_limit_requests_per_window": self.rate_limit_requests_per_window,
             "rate_limit_window_seconds": self.rate_limit_window_seconds,
             "max_request_body_bytes": self.max_request_body_bytes,
+            "max_document_upload_bytes": self.max_document_upload_bytes,
             "credentials_configured": {
                 "anthropic_api_key": self.anthropic_api_key is not None,
                 "openai_api_key": self.openai_api_key is not None,

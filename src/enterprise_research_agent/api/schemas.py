@@ -6,6 +6,11 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from enterprise_research_agent.observability.audit import AuditEvent
+from enterprise_research_agent.rag.models import (
+    DocumentIngestionJob,
+    DocumentSummary,
+    ErasureRecord,
+)
 from enterprise_research_agent.schemas.research import Evidence, ResearchPlan, ResearchReport
 from enterprise_research_agent.services.citations import CitationValidationResult
 from enterprise_research_agent.storage.runs import RunStatus, StoredRunSummary
@@ -134,3 +139,69 @@ class RunAuditResponse(BaseModel):
     run_id: str
     tenant_id: str | None = None
     audit_trail: list[AuditEvent] = Field(default_factory=list)
+
+
+class DocumentListResponse(BaseModel):
+    """Tenant-visible RAG documents returned by GET /documents."""
+
+    items: list[DocumentSummary] = Field(default_factory=list)
+    total: int = Field(ge=0)
+
+
+class DocumentDeleteResponse(BaseModel):
+    """Confirmation returned by DELETE /documents/{doc_id}."""
+
+    deleted: bool = True
+    doc_id: str
+    deleted_chunk_ids: list[str] = Field(default_factory=list)
+
+
+class GDPRErasureRequest(BaseModel):
+    """Request payload for POST /gdpr/erasure (GDPR Art. 17)."""
+
+    data_subject_id: str = Field(min_length=1, max_length=256)
+    tenant_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "Optional tenant override allowed only for admin tokens. "
+            "Non-admin tokens scope erasure strictly to their Bearer tenant_id."
+        ),
+    )
+
+    @field_validator("data_subject_id")
+    @classmethod
+    def _strip_subject_id(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("data_subject_id cannot be blank.")
+        return stripped
+
+
+class GDPRErasureResponse(ErasureRecord):
+    """Unified Art. 17 erasure receipt covering both RAG vector store and persisted run history."""
+
+    deleted_run_ids: list[str] = Field(default_factory=list)
+    runs_verified_absent: bool = True
+
+
+__all__ = [
+    "AdminConfigResponse",
+    "DocumentDeleteResponse",
+    "DocumentIngestionJob",
+    "DocumentListResponse",
+    "ErrorDetail",
+    "ErrorResponse",
+    "GDPRErasureRequest",
+    "GDPRErasureResponse",
+    "GraphStructureResponse",
+    "HealthResponse",
+    "PaginatedRunsResponse",
+    "ReadinessCheck",
+    "ReadinessResponse",
+    "ResearchRequest",
+    "ResearchResponse",
+    "RunAuditResponse",
+    "RunDeleteResponse",
+    "RunDetailResponse",
+]

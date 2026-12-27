@@ -5,7 +5,13 @@ from pathlib import Path
 
 from enterprise_research_agent.rag.embeddings import EmbeddingProvider, HashEmbeddings
 from enterprise_research_agent.rag.ingestion import chunk_document, load_documents_from_dir
-from enterprise_research_agent.rag.models import Document, DocumentChunk, ErasureRecord, ScoredChunk
+from enterprise_research_agent.rag.models import (
+    Document,
+    DocumentChunk,
+    DocumentSummary,
+    ErasureRecord,
+    ScoredChunk,
+)
 from enterprise_research_agent.rag.store import InMemoryHybridStore, VectorStore
 
 
@@ -84,3 +90,31 @@ class RAGRetriever:
     ) -> ErasureRecord:
         """Execute verifiable GDPR Art. 17 deletion across the store."""
         return await self.store.erase_by_data_subject(data_subject_id, tenant_id=tenant_id)
+
+    async def list_documents(
+        self,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+        data_subject_id: str | None = None,
+    ) -> list[DocumentSummary]:
+        """List distinct indexed documents visible to the authorized tenant."""
+        return await self.store.list_documents(
+            tenant_id=tenant_id,
+            include_all_tenants=include_all_tenants,
+            data_subject_id=data_subject_id,
+        )
+
+    async def delete_document(
+        self,
+        doc_id: str,
+        *,
+        tenant_id: str | None = None,
+        include_all_tenants: bool = False,
+    ) -> list[str]:
+        """Delete a single indexed document scoped to the authorized tenant."""
+        return await self.store.delete_document(
+            doc_id,
+            tenant_id=tenant_id,
+            include_all_tenants=include_all_tenants,
+        )

@@ -1,10 +1,13 @@
 """Data models for document ingestion, hybrid retrieval, and verifiable GDPR erasure."""
 
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from enterprise_research_agent.schemas.research import SourceTrustLevel
+
+IngestionJobStatus = Literal["pending", "processing", "completed", "failed"]
 
 
 class Document(BaseModel):
@@ -59,3 +62,30 @@ class ErasureRecord(BaseModel):
     index_compacted: bool = True
     verified_absent: bool = True
     erased_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class DocumentSummary(BaseModel):
+    """Aggregated document metadata returned by GET /documents."""
+
+    doc_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    tenant_id: str | None = None
+    data_subject_id: str | None = None
+    trust_level: SourceTrustLevel = "internal_unverified"
+    chunk_count: int = Field(ge=0)
+    source_file: str | None = None
+
+
+class DocumentIngestionJob(BaseModel):
+    """Background ingestion job state returned by POST /documents and GET /documents/jobs/{id}."""
+
+    job_id: str = Field(min_length=1)
+    doc_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    tenant_id: str | None = None
+    data_subject_id: str | None = None
+    status: IngestionJobStatus = "pending"
+    chunks_indexed: int = Field(default=0, ge=0)
+    error: str | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    completed_at: datetime | None = None

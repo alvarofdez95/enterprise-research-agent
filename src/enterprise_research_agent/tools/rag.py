@@ -33,6 +33,10 @@ class RAGResearchTool:
                 await self.retriever.ingest_directory(self._documents_dir)
                 self._ingested = True
 
+    async def ensure_initialized(self) -> None:
+        """Ensure initial fixture ingestion has run when configured for lazy memory mode."""
+        await self._ensure_ingested()
+
     async def run(self, query: str, *, tenant_id: str | None = None) -> list[Evidence]:
         await self._ensure_ingested()
         scored_chunks = await self.retriever.retrieve(

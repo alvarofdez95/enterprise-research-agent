@@ -28,6 +28,7 @@ AuditEventType = Literal[
     "sql_policy_violation",
     "run_deleted",
     "runs_purged",
+    "document_deleted",
     "gdpr_erasure",
 ]
 
