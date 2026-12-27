@@ -54,3 +54,8 @@ vector_store/
 eval-reports/
 *.db
 *.sqlite3
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
