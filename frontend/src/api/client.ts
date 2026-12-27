@@ -3,9 +3,18 @@ import createClient, { type Middleware } from "openapi-fetch";
 import { ApiClientError, parseApiError, type ApiErrorEnvelope } from "./errors";
 import type { components, paths } from "./schema";
 import { streamResearchRequest, type ResearchStreamEvent } from "./stream";
+import { parseContentDispositionFilename } from "../utils/download";
 
 export { ApiClientError, parseApiError };
 export type { ApiErrorEnvelope };
+
+export type ExportFormat = "md" | "json" | "pdf";
+
+export interface ExportRunResult {
+  blob: Blob;
+  filename: string;
+  contentType: string;
+}
 
 export type HealthResponse = components["schemas"]["HealthResponse"];
 export type ReadinessResponse = components["schemas"]["ReadinessResponse"];
@@ -42,6 +51,8 @@ export interface EnterpriseApiClient {
     offset?: number;
     search?: string;
   }) => Promise<PaginatedRunsResponse>;
+  getRunDetail: (runId: string) => Promise<RunDetailResponse>;
+  exportRun: (runId: string, format: ExportFormat) => Promise<ExportRunResult>;
   getAdminConfig: () => Promise<AdminConfigResponse>;
   verifyToken: (token: string) => Promise<void>;
   streamResearch: (
@@ -126,6 +137,59 @@ export function createApiClient(
         }),
         "Unable to fetch research run history.",
       );
+    },
+
+    async getRunDetail(runId: string): Promise<RunDetailResponse> {
+      return unwrap(
+        raw.GET("/runs/{run_id}", {
+          params: { path: { run_id: runId } },
+        }),
+        "Unable to load research run details.",
+      );
+    },
+
+    async exportRun(runId: string, format: ExportFormat): Promise<ExportRunResult> {
+      const headers: Record<string, string> = {};
+      const token = getToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const encodedId = encodeURIComponent(runId);
+      const url = `${baseUrl}/runs/${encodedId}/export?format=${encodeURIComponent(format)}`;
+
+      let response: Response;
+      try {
+        response = await fetch(url, { method: "GET", headers });
+      } catch {
+        throw new ApiClientError(0, "network_error", "Unable to reach export endpoint.", null);
+      }
+
+      if (!response.ok) {
+        let parsedBody: unknown = null;
+        try {
+          const rawText = await response.text();
+          if (rawText.trim()) {
+            parsedBody = JSON.parse(rawText) as unknown;
+          }
+        } catch {
+          parsedBody = null;
+        }
+        throw parseApiError(
+          response.status,
+          parsedBody,
+          `Unable to export run as ${format.toUpperCase()}.`,
+        );
+      }
+
+      const safeFallbackId = runId.replace(/[^A-Za-z0-9._-]/g, "_") || "run";
+      const fallbackFilename = `research-run-${safeFallbackId}.${format}`;
+      const filename = parseContentDispositionFilename(
+        response.headers.get("Content-Disposition"),
+        fallbackFilename,
+      );
+      const contentType = response.headers.get("Content-Type") ?? "application/octet-stream";
+      const blob = await response.blob();
+      return { blob, filename, contentType };
     },
 
     async getAdminConfig(): Promise<AdminConfigResponse> {

@@ -67,4 +67,28 @@ describe("API client", () => {
       runId: "req-bad-key",
     });
   });
+
+  it("downloads run exports with Bearer auth and parses Content-Disposition filename", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("%PDF-1.4\n%%EOF", {
+        status: 200,
+        headers: {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": 'attachment; filename="research-run-run-42.pdf"',
+        },
+      }),
+    );
+
+    const client = createApiClient(() => "era_export_token", "http://127.0.0.1:8000");
+    const exported = await client.exportRun("run-42", "pdf");
+
+    expect(exported.filename).toBe("research-run-run-42.pdf");
+    expect(exported.contentType).toBe("application/pdf");
+    expect(exported.blob.size).toBeGreaterThan(0);
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe("http://127.0.0.1:8000/runs/run-42/export?format=pdf");
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe(
+      "Bearer era_export_token",
+    );
+  });
 });

@@ -71,7 +71,14 @@ function makeFinalResponse(runId: string, query: string): ResearchResponse {
     tool_calls_executed: 2,
     total_duration_ms: 210,
     errors: [],
-    markdown: "# Report",
+    markdown: [
+      `# Research Report: ${query}`,
+      "",
+      "## Executive Summary",
+      "Q4 revenue reached 4.2M EUR [E1] under the 90-day SLA policy [E2].",
+      "",
+      "*AI-assisted research output (EU AI Act Art. 50 notice). Verify cited sources before high-impact decisions.*",
+    ].join("\n"),
     audit_trail: [],
   };
 }
@@ -317,9 +324,13 @@ describe("ResearchPage live streaming UI", () => {
     });
 
     const summary = await screen.findByTestId("research-result-summary");
-    expect(summary).toHaveTextContent("Q4 revenue reached 4.2M EUR [E1]");
+    expect(summary).toHaveTextContent("Q4 revenue reached 4.2M EUR");
     expect(summary).toHaveTextContent("EU AI Act Art. 50 notice");
     expect(summary).toHaveTextContent("Citations verified");
+
+    // Clicking an inline citation in the streamed report opens the verifiable evidence drawer.
+    await user.click(screen.getByTestId("citation-link-E1"));
+    expect(await screen.findByTestId("evidence-drawer")).toHaveTextContent("Q4 Revenue Summary");
 
     for (const phaseId of ["plan", "tools", "fusion", "synthesis", "validation"]) {
       expect(screen.getByTestId(`phase-${phaseId}`)).toHaveAttribute("data-status", "completed");
