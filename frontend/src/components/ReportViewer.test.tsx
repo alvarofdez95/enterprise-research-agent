@@ -268,21 +268,33 @@ describe("ReportViewer and EvidenceDrawer", () => {
     expect(writeTextMock).toHaveBeenCalledWith(result.markdown);
     expect(await screen.findByRole("button", { name: /Copied!/i })).toBeInTheDocument();
 
-    // Download MD, JSON, PDF
+    // Download MD, JSON, PDF (assert size/type/filename instead of cross-realm instanceof Blob).
     await user.click(screen.getByRole("button", { name: /Download MD/i }));
     await waitFor(() => {
-      expect(triggerSpy).toHaveBeenCalledWith(expect.any(Blob), "research-run-run-viewer-1.md");
+      expect(triggerSpy).toHaveBeenCalledTimes(1);
     });
+    const [mdBlob, mdFilename] = triggerSpy.mock.calls[0] ?? [];
+    expect(mdFilename).toBe("research-run-run-viewer-1.md");
+    expect(mdBlob?.size).toBe("# Markdown Export".length);
+    expect(mdBlob?.type).toContain("text/markdown");
 
     await user.click(screen.getByRole("button", { name: /Download JSON/i }));
     await waitFor(() => {
-      expect(triggerSpy).toHaveBeenCalledWith(expect.any(Blob), "research-run-run-viewer-1.json");
+      expect(triggerSpy).toHaveBeenCalledTimes(2);
     });
+    const [jsonBlob, jsonFilename] = triggerSpy.mock.calls[1] ?? [];
+    expect(jsonFilename).toBe("research-run-run-viewer-1.json");
+    expect(jsonBlob?.size).toBe('{"run_id":"run-viewer-1"}'.length);
+    expect(jsonBlob?.type).toContain("application/json");
 
     await user.click(screen.getByRole("button", { name: /Download PDF/i }));
     await waitFor(() => {
-      expect(triggerSpy).toHaveBeenCalledWith(expect.any(Blob), "research-run-run-viewer-1.pdf");
+      expect(triggerSpy).toHaveBeenCalledTimes(3);
     });
+    const [pdfBlob, pdfFilename] = triggerSpy.mock.calls[2] ?? [];
+    expect(pdfFilename).toBe("research-run-run-viewer-1.pdf");
+    expect(pdfBlob?.size).toBe("%PDF-1.4\n%%EOF".length);
+    expect(pdfBlob?.type).toContain("application/pdf");
 
     // Verify Bearer header was passed on export requests.
     const [, firstInit] = fetchMock.mock.calls[0] ?? [];
