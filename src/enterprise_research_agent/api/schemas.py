@@ -44,12 +44,14 @@ class ResearchResponse(BaseModel):
     """Structured response returned by POST /research."""
 
     run_id: str
+    trace_id: str | None = None
     query: str
     plan: ResearchPlan
     evidence: list[Evidence]
     report: ResearchReport
     citation_validation: CitationValidationResult
     total_tokens: int
+    estimated_cost_usd: float = Field(default=0.0, ge=0.0)
     steps_executed: int
     tool_calls_executed: int = 0
     total_duration_ms: float

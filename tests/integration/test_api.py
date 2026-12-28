@@ -1443,3 +1443,80 @@ async def test_documents_api_validates_pdf_type_size_and_tenant_delete() -> None
         assert (
             await client.delete("/documents/omega_sop", headers=_bearer(ACME_API_KEY))
         ).status_code == 404
+
+
+async def test_observability_trace_id_in_response_audit_stream_metrics_and_sink() -> None:
+    from enterprise_research_agent.observability import (
+        PROMETHEUS_CONTENT_TYPE,
+        SQLiteAuditSink,
+    )
+
+    sink = SQLiteAuditSink()
+    application = create_app(settings=_auth_settings(), audit_sink=sink)
+    incoming_trace_id = "abcdef0123456789abcdef0123456789"
+    traceparent = f"00-{incoming_trace_id}-1111222233334444-01"
+
+    try:
+        async with application.router.lifespan_context(application):
+            transport = httpx.ASGITransport(app=application)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                # 1. POST /research propagates incoming W3C traceparent to response & sink.
+                res = await client.post(
+                    "/research",
+                    headers={**_bearer(ACME_API_KEY), "traceparent": traceparent},
+                    json={"query": "Compara ventas de 2025 con tendencias del mercado europeo"},
+                )
+                assert res.status_code == 200
+                assert res.headers.get("x-trace-id") == incoming_trace_id
+                body = res.json()
+                assert body["trace_id"] == incoming_trace_id
+                assert body["estimated_cost_usd"] == 0.0
+                assert body["audit_trail"]
+                assert all(ev["trace_id"] == incoming_trace_id for ev in body["audit_trail"])
+
+                # Audit sink persisted all run events with the same trace_id.
+                persisted = sink.query(trace_id=incoming_trace_id)
+                assert len(persisted) >= len(body["audit_trail"])
+
+                # 2. POST /research/stream mints a 32-hex trace_id for every SSE frame.
+                async with client.stream(
+                    "POST",
+                    "/research/stream",
+                    headers=_bearer(ACME_API_KEY),
+                    json={"query": "Politica interna EU AI Act Art. 50"},
+                ) as sse_res:
+                    assert sse_res.status_code == 200
+                    stream_trace_id = sse_res.headers.get("x-trace-id")
+                    assert stream_trace_id is not None and len(stream_trace_id) == 32
+                    raw_sse = (await sse_res.aread()).decode("utf-8")
+
+                frames = _parse_sse_frames(raw_sse)
+                assert all(payload["trace_id"] == stream_trace_id for _, payload in frames)
+                assert frames[-1][1]["data"]["result"]["trace_id"] == stream_trace_id
+
+                # 3. GET /metrics exposes Prometheus counters and histograms.
+                metrics_res = await client.get("/metrics")
+                assert metrics_res.status_code == 200
+                assert metrics_res.headers["content-type"] == PROMETHEUS_CONTENT_TYPE
+                metrics_body = metrics_res.text
+                assert "era_research_runs_total" in metrics_body
+                assert "era_tool_calls_total" in metrics_body
+                assert "era_tool_duration_seconds_count" in metrics_body
+                assert "era_tokens_total" in metrics_body
+                assert "era_citation_validations_total" in metrics_body
+
+        # 4. Optional METRICS_AUTH_REQUIRED enforces admin Bearer auth on /metrics.
+        protected_app = create_app(
+            settings=_auth_settings(metrics_auth_required=True),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=protected_app),
+            base_url="http://testserver",
+        ) as client:
+            assert (await client.get("/metrics")).status_code == 401
+            assert (await client.get("/metrics", headers=_bearer(ACME_API_KEY))).status_code == 403
+            assert (await client.get("/metrics", headers=_bearer(ADMIN_API_KEY))).status_code == 200
+    finally:
+        sink.close()

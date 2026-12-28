@@ -74,7 +74,18 @@ from enterprise_research_agent.graph.state import ResearchState
 from enterprise_research_agent.llm.errors import LLMError, LLMTimeoutError
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
-from enterprise_research_agent.observability.audit import emit_audit_event
+from enterprise_research_agent.observability.audit import emit_audit_event, set_audit_sink
+from enterprise_research_agent.observability.metrics import (
+    PROMETHEUS_CONTENT_TYPE,
+    MetricsRegistry,
+)
+from enterprise_research_agent.observability.pricing import PricingRates, parse_model_pricing_json
+from enterprise_research_agent.observability.sink import AuditSink, create_audit_sink
+from enterprise_research_agent.observability.tracing import (
+    configure_tracing,
+    normalize_trace_id,
+    parse_traceparent_header,
+)
 from enterprise_research_agent.rag.ingestion import (
     DocumentTooLargeError,
     UnsupportedDocumentTypeError,
@@ -131,8 +142,12 @@ class _AppRuntime:
     graph: CompiledStateGraph[ResearchState, None, Any, Any]
     graph_topology: GraphStructureResponse
     run_store: RunStore
+    metrics: MetricsRegistry
+    pricing_overrides: dict[str, PricingRates]
+    audit_sink: AuditSink | None
     owns_tools: bool
     owns_run_store: bool
+    owns_audit_sink: bool
     document_jobs: dict[str, DocumentIngestionJob] = field(default_factory=dict)
 
 
@@ -283,6 +298,8 @@ def create_app(
     auth_service: AuthService | None = None,
     rate_limiter: TenantRateLimiter | None = None,
     run_store: RunStore | None = None,
+    metrics: MetricsRegistry | None = None,
+    audit_sink: AuditSink | None = None,
 ) -> FastAPI:
     """Create the FastAPI application without eagerly loading environment secrets at import time."""
     init_lock = asyncio.Lock()
@@ -319,6 +336,16 @@ def create_app(
             active_run_store = (
                 run_store if run_store is not None else create_run_store(active_settings)
             )
+            active_metrics = metrics if metrics is not None else MetricsRegistry()
+            active_pricing = parse_model_pricing_json(active_settings.model_pricing_json)
+            owns_audit_sink = audit_sink is None
+            active_audit_sink = (
+                audit_sink if audit_sink is not None else create_audit_sink(active_settings)
+            )
+            configure_tracing(active_settings)
+            if active_audit_sink is not None:
+                set_audit_sink(active_audit_sink)
+
             compiled_graph = build_research_graph(
                 llm=active_llm,
                 tools=active_tools,
@@ -326,6 +353,8 @@ def create_app(
                 budget_guard=active_guard,
                 tool_timeout_seconds=active_settings.tool_timeout_seconds,
                 synthesis_max_tokens=active_settings.synthesis_max_tokens,
+                metrics=active_metrics,
+                pricing_overrides=active_pricing,
             )
             runtime = _AppRuntime(
                 settings=active_settings,
@@ -337,8 +366,12 @@ def create_app(
                 graph=compiled_graph,
                 graph_topology=_compute_graph_topology(compiled_graph),
                 run_store=active_run_store,
+                metrics=active_metrics,
+                pricing_overrides=active_pricing,
+                audit_sink=active_audit_sink,
                 owns_tools=owns_tools,
                 owns_run_store=owns_run_store,
+                owns_audit_sink=owns_audit_sink,
             )
             application.state.runtime = runtime
             application.state.settings = active_settings
@@ -349,6 +382,8 @@ def create_app(
             application.state.rate_limiter = active_limiter
             application.state.graph = compiled_graph
             application.state.run_store = active_run_store
+            application.state.metrics = active_metrics
+            application.state.audit_sink = active_audit_sink
             return runtime
 
     async def _check_pgvector_populated(runtime: _AppRuntime) -> None:
@@ -416,11 +451,29 @@ def create_app(
                 },
             )
 
+    async def _purge_expired_audit_sink_on_startup(runtime: _AppRuntime) -> None:
+        if runtime.audit_sink is None:
+            return
+        try:
+            runtime.audit_sink.purge_expired(runtime.settings.audit_retention_days)
+        except Exception as exc:
+            emit_audit_event(
+                run_id="startup",
+                event_type="api_error",
+                node="api_startup",
+                status="warning",
+                details={
+                    "audit_retention_days": runtime.settings.audit_retention_days,
+                    "error": str(exc),
+                },
+            )
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         runtime = await _ensure_runtime(application)
         await _check_pgvector_populated(runtime)
         await _purge_expired_runs_on_startup(runtime)
+        await _purge_expired_audit_sink_on_startup(runtime)
         try:
             yield
         finally:
@@ -428,6 +481,10 @@ def create_app(
                 close_tool_registry(runtime.tools)
             if runtime.owns_run_store:
                 runtime.run_store.close()
+            if runtime.audit_sink is not None:
+                set_audit_sink(None)
+                if runtime.owns_audit_sink:
+                    runtime.audit_sink.close()
             for attr in (
                 "runtime",
                 "settings",
@@ -438,6 +495,8 @@ def create_app(
                 "rate_limiter",
                 "graph",
                 "run_store",
+                "metrics",
+                "audit_sink",
             ):
                 if hasattr(application.state, attr):
                     delattr(application.state, attr)
@@ -620,6 +679,20 @@ def create_app(
         runtime = await _ensure_runtime(application)
         return runtime.graph_topology
 
+    @application.get("/metrics", tags=["system"])
+    async def prometheus_metrics(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> Response:
+        runtime = await _ensure_runtime(application)
+        if runtime.settings.metrics_auth_required:
+            principal = await _require_principal(request, authorization)
+            await _require_admin_principal(request, principal)
+        return Response(
+            content=runtime.metrics.render_prometheus(),
+            media_type=PROMETHEUS_CONTENT_TYPE,
+        )
+
     def _authorize_and_rate_limit(
         runtime: _AppRuntime,
         run_id: str,
@@ -685,11 +758,13 @@ def create_app(
     ) -> ResearchResponse:
         runtime = await _ensure_runtime(application)
         run_id = _request_run_id(request)
+        trace_id = normalize_trace_id(parse_traceparent_header(request.headers.get("traceparent")))
         effective_tenant_id, rl_headers = _authorize_and_rate_limit(
             runtime, run_id, payload, principal
         )
         for header_name, header_val in rl_headers.items():
             response.headers[header_name] = header_val
+        response.headers["X-Trace-ID"] = trace_id
 
         result = await run_research(
             payload.query,
@@ -700,17 +775,22 @@ def create_app(
             budget_guard=runtime.budget_guard,
             graph=runtime.graph,
             run_id=run_id,
+            trace_id=trace_id,
+            metrics=runtime.metrics,
+            pricing_overrides=runtime.pricing_overrides,
         )
         runtime.run_store.save_run(result, tenant_id=effective_tenant_id)
 
         return ResearchResponse(
             run_id=result.run_id,
+            trace_id=result.trace_id,
             query=result.query,
             plan=result.plan,
             evidence=result.evidence,
             report=result.report,
             citation_validation=result.citation_validation,
             total_tokens=result.total_tokens,
+            estimated_cost_usd=result.estimated_cost_usd,
             steps_executed=result.steps_executed,
             tool_calls_executed=result.tool_calls_executed,
             total_duration_ms=result.total_duration_ms,
@@ -727,6 +807,7 @@ def create_app(
     ) -> StreamingResponse:
         runtime = await _ensure_runtime(application)
         run_id = _request_run_id(request)
+        trace_id = normalize_trace_id(parse_traceparent_header(request.headers.get("traceparent")))
         effective_tenant_id, rl_headers = _authorize_and_rate_limit(
             runtime, run_id, payload, principal
         )
@@ -741,6 +822,9 @@ def create_app(
                 budget_guard=runtime.budget_guard,
                 graph=runtime.graph,
                 run_id=run_id,
+                trace_id=trace_id,
+                metrics=runtime.metrics,
+                pricing_overrides=runtime.pricing_overrides,
                 include_markdown=payload.include_markdown,
                 include_audit_trail=payload.include_audit_trail,
                 on_complete=lambda res: runtime.run_store.save_run(
@@ -751,6 +835,7 @@ def create_app(
 
         sse_headers = {
             **rl_headers,
+            "X-Trace-ID": trace_id,
             "Cache-Control": "no-cache, no-store",
             "X-Accel-Buffering": "no",
         }
@@ -836,6 +921,7 @@ def create_app(
         res = record.result
         return RunDetailResponse(
             run_id=record.run_id,
+            trace_id=res.trace_id or None,
             tenant_id=record.tenant_id,
             status=record.status,
             created_at=record.created_at,
@@ -845,6 +931,7 @@ def create_app(
             report=res.report,
             citation_validation=res.citation_validation,
             total_tokens=res.total_tokens,
+            estimated_cost_usd=res.estimated_cost_usd,
             steps_executed=res.steps_executed,
             tool_calls_executed=res.tool_calls_executed,
             total_duration_ms=res.total_duration_ms,

@@ -72,6 +72,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Prometheus Metrics */
+        get: operations["prometheus_metrics_metrics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/research": {
         parameters: {
             query?: never;
@@ -269,6 +286,8 @@ export interface components {
             event_id?: string;
             /** Run Id */
             run_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
             /**
              * Timestamp
              * Format: date-time
@@ -673,6 +692,8 @@ export interface components {
         ResearchResponse: {
             /** Run Id */
             run_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
             /** Query */
             query: string;
             plan: components["schemas"]["ResearchPlan"];
@@ -682,6 +703,11 @@ export interface components {
             citation_validation: components["schemas"]["CitationValidationResult"];
             /** Total Tokens */
             total_tokens: number;
+            /**
+             * Estimated Cost Usd
+             * @default 0
+             */
+            estimated_cost_usd: number;
             /** Steps Executed */
             steps_executed: number;
             /**
@@ -730,6 +756,8 @@ export interface components {
         RunDetailResponse: {
             /** Run Id */
             run_id: string;
+            /** Trace Id */
+            trace_id?: string | null;
             /** Query */
             query: string;
             plan: components["schemas"]["ResearchPlan"];
@@ -739,6 +767,11 @@ export interface components {
             citation_validation: components["schemas"]["CitationValidationResult"];
             /** Total Tokens */
             total_tokens: number;
+            /**
+             * Estimated Cost Usd
+             * @default 0
+             */
+            estimated_cost_usd: number;
             /** Steps Executed */
             steps_executed: number;
             /**
@@ -917,6 +950,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GraphStructureResponse"];
+                };
+            };
+        };
+    };
+    prometheus_metrics_metrics_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

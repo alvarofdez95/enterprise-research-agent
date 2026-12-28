@@ -118,6 +118,53 @@
         }
       }
     },
+    "/metrics": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Prometheus Metrics",
+        "operationId": "prometheus_metrics_metrics_get",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/research": {
       "post": {
         "tags": [
@@ -931,6 +978,17 @@
             "type": "string",
             "minLength": 1,
             "title": "Run Id"
+          },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
           },
           "timestamp": {
             "type": "string",
@@ -1913,6 +1971,17 @@
             "type": "string",
             "title": "Run Id"
           },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          },
           "query": {
             "type": "string",
             "title": "Query"
@@ -1936,6 +2005,12 @@
           "total_tokens": {
             "type": "integer",
             "title": "Total Tokens"
+          },
+          "estimated_cost_usd": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Estimated Cost Usd",
+            "default": 0.0
           },
           "steps_executed": {
             "type": "integer",
@@ -2048,6 +2123,17 @@
             "type": "string",
             "title": "Run Id"
           },
+          "trace_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Id"
+          },
           "query": {
             "type": "string",
             "title": "Query"
@@ -2071,6 +2157,12 @@
           "total_tokens": {
             "type": "integer",
             "title": "Total Tokens"
+          },
+          "estimated_cost_usd": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Estimated Cost Usd",
+            "default": 0.0
           },
           "steps_executed": {
             "type": "integer",

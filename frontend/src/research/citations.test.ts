@@ -92,6 +92,7 @@ describe("citations helpers", () => {
       },
       citation_validation: { is_valid: true, issues: [], valid_cited_ids: ["E1"] },
       total_tokens: 100,
+      estimated_cost_usd: 0,
       steps_executed: 4,
       tool_calls_executed: 1,
       total_duration_ms: 40,

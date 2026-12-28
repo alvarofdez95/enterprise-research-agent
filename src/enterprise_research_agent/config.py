@@ -7,12 +7,14 @@ from typing import Annotated, Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from enterprise_research_agent.observability.pricing import parse_model_pricing_json
 from enterprise_research_agent.security.budget_guard import MIN_SEQUENTIAL_STEPS
 
 LLMProvider = Literal["mock", "anthropic", "openai", "ollama"]
 WebSearchProvider = Literal["stub", "brave", "tavily"]
 RetrieverBackend = Literal["memory", "pgvector"]
 EmbeddingsProvider = Literal["hash", "openai", "local"]
+AuditSinkBackend = Literal["none", "file", "sqlite"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 
@@ -55,6 +57,15 @@ class Settings(BaseSettings):
     # External integrations & observability
     mcp_server_url: str | None = None
     langsmith_project: str = "enterprise-research-agent"
+    langsmith_tracing: bool = False
+    otel_enabled: bool = False
+    otel_service_name: str = "enterprise-research-agent"
+    otel_exporter_otlp_endpoint: str | None = None
+    metrics_auth_required: bool = False
+    model_pricing_json: str | None = None
+    audit_sink_backend: AuditSinkBackend = "none"
+    audit_sink_path: str | None = None
+    audit_retention_days: int = Field(default=90, ge=1, le=3_650)
     log_level: LogLevel = "INFO"
 
     # API security: CORS, per-tenant rate limiting, and request body cap
@@ -83,6 +94,9 @@ class Settings(BaseSettings):
         "embeddings_model",
         "embeddings_dimensions",
         "mcp_server_url",
+        "otel_exporter_otlp_endpoint",
+        "model_pricing_json",
+        "audit_sink_path",
         "anthropic_api_key",
         "openai_api_key",
         "brave_search_api_key",
@@ -156,6 +170,8 @@ class Settings(BaseSettings):
             raise ValueError("DATABASE_URL is required when RETRIEVER_BACKEND='pgvector'.")
         if self.embeddings_provider == "openai" and self.openai_api_key is None:
             raise ValueError("OPENAI_API_KEY is required when EMBEDDINGS_PROVIDER='openai'.")
+        if self.model_pricing_json is not None:
+            parse_model_pricing_json(self.model_pricing_json)
         if self.cors_allow_credentials and "*" in self.cors_allowed_origins:
             raise ValueError(
                 "Wildcard '*' in CORS_ALLOWED_ORIGINS cannot be combined with "
@@ -182,6 +198,12 @@ class Settings(BaseSettings):
             "embeddings_dimensions": self.embeddings_dimensions,
             "rag_rrf_k": self.rag_rrf_k,
             "rag_rerank_enabled": self.rag_rerank_enabled,
+            "otel_enabled": self.otel_enabled,
+            "otel_service_name": self.otel_service_name,
+            "langsmith_tracing": self.langsmith_tracing,
+            "metrics_auth_required": self.metrics_auth_required,
+            "audit_sink_backend": self.audit_sink_backend,
+            "audit_retention_days": self.audit_retention_days,
             "log_level": self.log_level,
             "max_agent_steps": self.max_agent_steps,
             "max_tools_per_query": self.max_tools_per_query,

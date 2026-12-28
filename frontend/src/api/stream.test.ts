@@ -54,6 +54,7 @@ function makeSampleResponse(runId = "run-stream-1"): ResearchResponse {
       valid_cited_ids: ["E1"],
     },
     total_tokens: 420,
+    estimated_cost_usd: 0,
     steps_executed: 4,
     tool_calls_executed: 2,
     total_duration_ms: 145.5,
