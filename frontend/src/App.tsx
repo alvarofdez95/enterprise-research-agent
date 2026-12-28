@@ -5,6 +5,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-route
 import { AuthProvider } from "./auth/AuthContext";
 import { useAuth } from "./auth/useAuth";
 import { AppShell } from "./components/AppShell";
+import { DocumentsPage } from "./pages/DocumentsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { ResearchPage } from "./pages/ResearchPage";
 import { RunComparePage } from "./pages/RunComparePage";
@@ -38,6 +39,7 @@ export function AppRoutes() {
         <Route path="/runs" element={<RunsHistoryPage />} />
         <Route path="/runs/compare" element={<RunComparePage />} />
         <Route path="/runs/:runId" element={<RunDetailPage />} />
+        <Route path="/documents" element={<DocumentsPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

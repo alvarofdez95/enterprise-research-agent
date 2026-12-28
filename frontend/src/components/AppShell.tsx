@@ -60,6 +60,18 @@ export function AppShell() {
               >
                 Runs
               </NavLink>
+              <NavLink
+                to="/documents"
+                className={({ isActive }) =>
+                  `rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                    isActive
+                      ? "bg-indigo-50 text-indigo-700"
+                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                  }`
+                }
+              >
+                Documents
+              </NavLink>
             </nav>
           </div>
 

@@ -126,4 +126,94 @@ describe("API client", () => {
     expect(new URL(delReq.url).pathname).toBe("/runs/run-del-7");
     expect(delReq.headers.get("Authorization")).toBe("Bearer era_runs_token");
   });
+
+  it("supports document upload, job polling, listing, deletion, and GDPR Art. 17 erasure", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            job_id: "job-1",
+            doc_id: "doc-maria",
+            filename: "maria.md",
+            tenant_id: "acme",
+            data_subject_id: "subject-maria",
+            status: "pending",
+            chunks_indexed: 0,
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            job_id: "job-1",
+            doc_id: "doc-maria",
+            filename: "maria.md",
+            tenant_id: "acme",
+            data_subject_id: "subject-maria",
+            status: "completed",
+            chunks_indexed: 3,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ deleted: true, doc_id: "doc-maria", deleted_chunk_ids: ["c1"] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            data_subject_id: "subject-maria",
+            tenant_id: "acme",
+            deleted_chunk_ids: ["c1"],
+            index_compacted: true,
+            verified_absent: true,
+            deleted_run_ids: ["run-1"],
+            runs_verified_absent: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const client = createApiClient(() => "era_docs_token", "http://127.0.0.1:8000");
+    const file = new File(["# Maria note"], "maria.md", { type: "text/markdown" });
+
+    const job = await client.uploadDocument({
+      file,
+      dataSubjectId: "subject-maria",
+      title: "Maria Note",
+    });
+    expect(job.job_id).toBe("job-1");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("http://127.0.0.1:8000/documents");
+    const uploadInit = fetchMock.mock.calls[0]?.[1];
+    expect((uploadInit?.headers as Record<string, string>)?.Authorization).toBe(
+      "Bearer era_docs_token",
+    );
+    expect(uploadInit?.body).toBeInstanceOf(FormData);
+
+    const completedJob = await client.getDocumentJob("job-1");
+    expect(completedJob.status).toBe("completed");
+    expect(completedJob.chunks_indexed).toBe(3);
+
+    await client.listDocuments({ dataSubjectId: "subject-maria" });
+    const listReq = fetchMock.mock.calls[2]?.[0] as Request;
+    expect(new URL(listReq.url).searchParams.get("data_subject_id")).toBe("subject-maria");
+
+    const deleted = await client.deleteDocument("doc-maria");
+    expect(deleted.deleted).toBe(true);
+
+    const receipt = await client.eraseDataSubject({ data_subject_id: "subject-maria" });
+    expect(receipt.verified_absent).toBe(true);
+    expect(receipt.deleted_run_ids).toEqual(["run-1"]);
+  });
 });
