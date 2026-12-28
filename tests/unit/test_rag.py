@@ -249,7 +249,8 @@ async def test_pgvector_store_executes_tenant_sql_and_reindex_erasure() -> None:
     results = await store.search("GDPR", vecs[0], top_k=3, tenant_id="acme")
     assert len(results) == 1
     assert results[0].chunk.tenant_id == "acme"
-    assert results[0].score == 0.92
+    assert results[0].vector_score == 0.92
+    assert results[0].score > 0.0
 
     receipt = await store.erase_by_data_subject("subject-1", tenant_id="acme")
     assert receipt.deleted_chunk_ids == ["doc1#chunk-0"]
@@ -477,3 +478,217 @@ async def test_retriever_lists_and_deletes_documents_with_tenant_isolation() -> 
         include_all_tenants=True,
     )
     assert deleted_global
+
+
+def test_chunk_document_splits_by_markdown_headings_and_tracks_pages() -> None:
+    md_doc = Document(
+        doc_id="handbook",
+        title="Security Handbook",
+        content=(
+            "# Security Policy\n\n"
+            "Overview of security principles.\n\n"
+            "## Access Control\n\n"
+            "All API routes require Bearer authentication.\n\n"
+            "### Token Rotation\n\n"
+            "Rotate API keys every 90 days.\n\n"
+            "## Incident Response\n\n"
+            "```markdown\n"
+            "# Not a real heading inside code fence\n"
+            "```\n\n"
+            "Escalate critical incidents within 1 hour.\n"
+        ),
+        tenant_id="acme",
+        trust_level="verified_internal",
+    )
+
+    chunks = chunk_document(md_doc, chunk_size=500, chunk_overlap=50)
+    sections = [chunk.section for chunk in chunks]
+    assert sections == [
+        "Security Policy",
+        "Security Policy > Access Control",
+        "Security Policy > Access Control > Token Rotation",
+        "Security Policy > Incident Response",
+    ]
+    assert all(chunk.metadata.get("section") == chunk.section for chunk in chunks)
+    assert all(chunk.page is None for chunk in chunks)
+
+    # Multi-page PDF / form-feed documents track 1-indexed page numbers.
+    paged_doc = Document(
+        doc_id="annual_pdf",
+        title="Annual Compliance Report",
+        content="Page one summary on GDPR controls.\fPage two findings on EU AI Act Art. 50.",
+        tenant_id="acme",
+        metadata={"file_type": "pdf", "source_file": "annual.pdf"},
+    )
+    paged_chunks = chunk_document(paged_doc, chunk_size=500, chunk_overlap=50)
+    assert [c.page for c in paged_chunks] == [1, 2]
+    assert [c.metadata.get("page") for c in paged_chunks] == [1, 2]
+
+
+def test_extract_pdf_pages_handles_multipage_streams() -> None:
+    import zlib
+
+    from enterprise_research_agent.rag import extract_pdf_pages, parse_uploaded_document
+
+    p1 = zlib.compress(b"BT /F1 12 Tf (First page telemetry) Tj ET")
+    p2 = zlib.compress(b"BT /F1 12 Tf (Second page compliance) Tj ET")
+    pdf_bytes = (
+        b"%PDF-1.4\n"
+        b"1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + p1 + b"\nendstream\nendobj\n"
+        b"2 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + p2 + b"\nendstream\nendobj\n%%EOF\n"
+    )
+
+    pages = extract_pdf_pages(pdf_bytes)
+    assert pages == ["First page telemetry", "Second page compliance"]
+
+    doc = parse_uploaded_document(
+        filename="two_pages.pdf",
+        raw_bytes=pdf_bytes,
+        tenant_id="acme",
+        content_type="application/pdf",
+    )
+    assert doc.metadata["page_count"] == 2
+    chunks = chunk_document(doc)
+    assert [c.page for c in chunks] == [1, 2]
+
+
+def test_reciprocal_rank_fusion_combines_dense_and_lexical_ranks() -> None:
+    from enterprise_research_agent.rag import reciprocal_rank_fusion
+
+    c1 = DocumentChunk(
+        chunk_id="c1",
+        doc_id="d1",
+        title="Doc 1",
+        content="Strong dense + strong lexical match",
+        chunk_index=0,
+    )
+    c2 = DocumentChunk(
+        chunk_id="c2",
+        doc_id="d2",
+        title="Doc 2",
+        content="Strong dense only",
+        chunk_index=0,
+    )
+    c3 = DocumentChunk(
+        chunk_id="c3",
+        doc_id="d3",
+        title="Doc 3",
+        content="Strong lexical only",
+        chunk_index=0,
+    )
+
+    fused = reciprocal_rank_fusion(
+        [c1, c2, c3],
+        vector_scores={"c1": 0.80, "c2": 0.99, "c3": 0.0},
+        lexical_scores={"c1": 0.85, "c2": 0.0, "c3": 0.95},
+        rrf_k=60,
+    )
+    # c1 ranks #2 in both modalities (2/62), beating single-modality rank #1 (1/61).
+    assert fused[0].chunk.chunk_id == "c1"
+    assert fused[0].score == round(1 / 62 + 1 / 62, 6)
+    assert fused[1].score == round(1 / 61, 6)
+
+
+async def test_optional_rerankers_and_section_page_citation_rendering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from enterprise_research_agent.rag import (
+        CrossEncoderReranker,
+        LocalEmbeddings,
+        TokenOverlapReranker,
+        create_embedding_provider,
+    )
+    from enterprise_research_agent.schemas.research import Citation, ResearchReport
+    from enterprise_research_agent.tools.registry import create_rag_retriever
+
+    # 1. LocalEmbeddings adapter with injected model + missing dependency error.
+    class _FakeSentenceModel:
+        def get_sentence_embedding_dimension(self) -> int:
+            return 32
+
+        def encode(
+            self, texts: list[str], *, normalize_embeddings: bool = True
+        ) -> list[list[float]]:
+            del normalize_embeddings
+            return [[0.25] * 32 for _ in texts]
+
+    local_emb = LocalEmbeddings(model_instance=_FakeSentenceModel())
+    assert local_emb.dimensions == 32
+    assert len(await local_emb.embed_texts(["alpha", "beta"])) == 2
+    assert await local_emb.embed_texts([]) == []
+
+    # 2. CrossEncoderReranker with injected model reorders by predicted score.
+    class _FakeCrossEncoder:
+        def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+            return [0.1 if "generic" in text else 0.95 for _, text in pairs]
+
+    cross_reranker = CrossEncoderReranker(model_instance=_FakeCrossEncoder())
+    doc_a = Document(
+        doc_id="doc_generic",
+        title="General Notes",
+        content="## Notes\n\nGeneric discussion about enterprise operations.",
+        tenant_id="acme",
+    )
+    doc_b = Document(
+        doc_id="doc_specific",
+        title="SLA Policy",
+        content=(
+            "## Retention SLA\n\n"
+            "Exact retention SLA window is 90 days for ACME telemetry.\fPage 2 appendix."
+        ),
+        tenant_id="acme",
+        metadata={"file_type": "pdf", "source_file": "sla.pdf"},
+    )
+    retriever = RAGRetriever(reranker=TokenOverlapReranker())
+    await retriever.ingest_documents([doc_a, doc_b])
+
+    hits = await retriever.retrieve("exact retention SLA window 90 days", top_k=2, tenant_id="acme")
+    assert hits[0].chunk.doc_id == "doc_specific"
+    assert hits[0].rerank_score is not None
+    assert hits[0].chunk.section == "Retention SLA"
+    assert hits[0].chunk.page == 1
+
+    cross_hits = await cross_reranker.rerank("retention SLA", hits, top_k=2)
+    assert cross_hits[0].chunk.doc_id == "doc_specific"
+    assert cross_hits[0].rerank_score == 0.95
+
+    # 3. RAGResearchTool propagates section/page metadata and ResearchReport formats it in Sources.
+    tool = RAGResearchTool(retriever=retriever, top_k=2)
+    evidence = await tool.run("exact retention SLA window 90 days", tenant_id="acme")
+    assert evidence[0].metadata["section"] == "Retention SLA"
+    assert evidence[0].metadata["page"] == 1
+    assert evidence[0].metadata["fusion_method"] == "rrf"
+
+    report = ResearchReport(
+        query="What is the retention SLA?",
+        executive_summary="Retention SLA is 90 days [E1].",
+        key_findings=[Citation(evidence_id="E1", claim="Retention SLA is 90 days.")],
+        analysis="Confirmed in [E1].",
+        cited_evidence_ids=["E1"],
+    )
+    md = report.to_markdown(evidence_map={ev.evidence_id: ev for ev in evidence})
+    assert "section: Retention SLA, p. 1" in md
+
+    # 4. Settings + factory wiring for hash, openai, local, and reranker toggle.
+    hash_settings = Settings(embeddings_provider="hash", rag_rrf_k=50, rag_rerank_enabled=True)
+    built_retriever = create_rag_retriever(hash_settings)
+    assert isinstance(built_retriever.embeddings, HashEmbeddings)
+    assert isinstance(built_retriever.reranker, TokenOverlapReranker)
+    assert hash_settings.public_summary()["embeddings_provider"] == "hash"
+    assert hash_settings.public_summary()["rag_rerank_enabled"] is True
+
+    with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+        Settings(embeddings_provider="openai", openai_api_key=None)
+
+    real_import = builtins.__import__
+
+    def _block_st(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "sentence_transformers":
+            raise ImportError("missing sentence_transformers")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_st)
+    with pytest.raises(LLMProviderDependencyError, match="sentence-transformers"):
+        create_embedding_provider(Settings(embeddings_provider="local"))
+    with pytest.raises(LLMProviderDependencyError, match="sentence-transformers"):
+        CrossEncoderReranker()

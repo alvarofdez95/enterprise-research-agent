@@ -1,9 +1,11 @@
-"""RAG ingestion, hybrid retrieval, multi-tenant isolation, and GDPR erasure."""
+"""RAG ingestion, hybrid RRF retrieval, reranking, multi-tenant isolation, and GDPR erasure."""
 
 from enterprise_research_agent.rag.embeddings import (
     EmbeddingProvider,
     HashEmbeddings,
+    LocalEmbeddings,
     OpenAIEmbeddings,
+    create_embedding_provider,
     tokenize,
 )
 from enterprise_research_agent.rag.ingestion import (
@@ -11,6 +13,7 @@ from enterprise_research_agent.rag.ingestion import (
     DocumentTooLargeError,
     UnsupportedDocumentTypeError,
     chunk_document,
+    extract_pdf_pages,
     extract_pdf_text,
     load_documents_from_dir,
     parse_markdown_document,
@@ -26,15 +29,23 @@ from enterprise_research_agent.rag.models import (
     IngestionJobStatus,
     ScoredChunk,
 )
+from enterprise_research_agent.rag.reranker import (
+    ChunkReranker,
+    CrossEncoderReranker,
+    TokenOverlapReranker,
+)
 from enterprise_research_agent.rag.retriever import RAGRetriever
 from enterprise_research_agent.rag.store import (
     InMemoryHybridStore,
     PgVectorStore,
     VectorStore,
+    reciprocal_rank_fusion,
 )
 
 __all__ = [
     "ALLOWED_DOCUMENT_EXTENSIONS",
+    "ChunkReranker",
+    "CrossEncoderReranker",
     "Document",
     "DocumentChunk",
     "DocumentIngestionJob",
@@ -45,17 +56,22 @@ __all__ = [
     "HashEmbeddings",
     "InMemoryHybridStore",
     "IngestionJobStatus",
+    "LocalEmbeddings",
     "OpenAIEmbeddings",
     "PgVectorStore",
     "RAGRetriever",
     "ScoredChunk",
+    "TokenOverlapReranker",
     "UnsupportedDocumentTypeError",
     "VectorStore",
     "chunk_document",
+    "create_embedding_provider",
+    "extract_pdf_pages",
     "extract_pdf_text",
     "load_documents_from_dir",
     "parse_markdown_document",
     "parse_uploaded_document",
+    "reciprocal_rank_fusion",
     "sanitize_doc_id",
     "tokenize",
 ]

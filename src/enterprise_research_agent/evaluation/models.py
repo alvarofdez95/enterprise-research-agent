@@ -98,6 +98,8 @@ class EvalSummary(BaseModel):
     mode: EvalMode = "offline_mock"
     llm_provider: str = "mock"
     llm_model: str = "mock-research-v1"
+    embeddings_provider: str = "hash"
+    rerank_enabled: bool = False
     judge_enabled: bool = False
     judge_model: str | None = None
     total_cases: int = Field(ge=0)
@@ -142,6 +144,10 @@ class EvalSummary(BaseModel):
             "",
             f"- **Mode:** {mode_note}",
             f"- **LLM:** `{self.llm_provider}` / `{self.llm_model}`",
+            (
+                f"- **Embeddings:** `{self.embeddings_provider}` "
+                f"(RRF fusion, rerank={'on' if self.rerank_enabled else 'off'})"
+            ),
             f"- **Judge:** `{self.judge_model}`" if self.judge_enabled else "- **Judge:** disabled",
             "",
             "| Metric | Measured Value |",

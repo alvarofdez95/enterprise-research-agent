@@ -28,6 +28,8 @@ _VALID_TRUST_LEVELS: set[str] = {
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", flags=re.DOTALL)
 _PDF_TEXT_BLOCK_RE = re.compile(rb"BT\b(.*?)\bET", flags=re.DOTALL)
 _SAFE_DOC_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_EXPLICIT_PAGE_MARKER_RE = re.compile(r"^\s*<!--\s*page:\s*(\d+)\s*-->\s*$", flags=re.IGNORECASE)
 
 
 class DocumentTooLargeError(ValueError):
@@ -164,12 +166,12 @@ def _extract_pdf_strings(block: bytes) -> list[str]:
     return pieces
 
 
-def extract_pdf_text(raw_bytes: bytes) -> str:
-    """Extract readable text from uncompressed or FlateDecode PDF 1.x content streams."""
+def extract_pdf_pages(raw_bytes: bytes) -> list[str]:
+    """Extract per-page text from uncompressed or FlateDecode PDF 1.x content streams."""
     if not raw_bytes.lstrip().startswith(b"%PDF-"):
         raise UnsupportedDocumentTypeError("Uploaded .pdf file is missing a valid %PDF- header.")
 
-    lines: list[str] = []
+    pages: list[str] = []
     for match in _PDF_STREAM_RE.finditer(raw_bytes):
         stream_data = match.group(1)
         candidates = [stream_data]
@@ -179,23 +181,33 @@ def extract_pdf_text(raw_bytes: bytes) -> str:
         for candidate in candidates:
             if b"BT" not in candidate or b"ET" not in candidate:
                 continue
-            found_any = False
+            page_lines: list[str] = []
             for text_block in _PDF_TEXT_BLOCK_RE.finditer(candidate):
                 extracted = _extract_pdf_strings(text_block.group(1))
                 if extracted:
-                    lines.extend(extracted)
-                    found_any = True
-            if found_any:
+                    page_lines.extend(extracted)
+            if page_lines:
+                page_text = "\n".join(line for line in page_lines if line.strip()).strip()
+                if page_text:
+                    pages.append(page_text)
                 break
 
-    if not lines:
+    if not pages:
+        fallback_lines: list[str] = []
         for text_block in _PDF_TEXT_BLOCK_RE.finditer(raw_bytes):
-            lines.extend(_extract_pdf_strings(text_block.group(1)))
+            fallback_lines.extend(_extract_pdf_strings(text_block.group(1)))
+        fallback_text = "\n".join(line for line in fallback_lines if line.strip()).strip()
+        if fallback_text:
+            pages.append(fallback_text)
 
-    joined = "\n".join(line for line in lines if line.strip()).strip()
-    if not joined:
+    if not pages:
         raise ValueError("Could not extract readable text from uploaded PDF.")
-    return joined
+    return pages
+
+
+def extract_pdf_text(raw_bytes: bytes) -> str:
+    """Extract readable text from PDF streams, separating pages with form-feed markers."""
+    return "\f".join(extract_pdf_pages(raw_bytes))
 
 
 def sanitize_doc_id(raw_id: str) -> str:
@@ -247,8 +259,11 @@ def parse_uploaded_document(
         raise ValueError(f"Unsupported trust_level {trust_level!r}.")
 
     headers: dict[str, str] = {}
+    pdf_page_count: int | None = None
     if ext == ".pdf":
-        body = extract_pdf_text(raw_bytes)
+        pdf_pages = extract_pdf_pages(raw_bytes)
+        pdf_page_count = len(pdf_pages)
+        body = "\f".join(pdf_pages)
     else:
         try:
             decoded = raw_bytes.decode("utf-8")
@@ -280,6 +295,8 @@ def parse_uploaded_document(
         "uploaded": True,
         **headers,
     }
+    if pdf_page_count is not None:
+        metadata["page_count"] = pdf_page_count
     return Document(
         doc_id=resolved_doc_id,
         title=resolved_title,
@@ -316,19 +333,88 @@ def load_documents_from_dir(directory: Path) -> list[Document]:
     return loaded
 
 
-def chunk_document(
-    doc: Document,
+def _split_into_pages(
+    content: str,
     *,
-    chunk_size: int = 600,
-    chunk_overlap: int = 100,
-) -> list[DocumentChunk]:
-    """Split a document into overlapping paragraph-aware chunks preserving all security metadata."""
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive.")
-    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
-        raise ValueError("chunk_overlap must satisfy 0 <= chunk_overlap < chunk_size.")
+    is_pdf: bool,
+) -> list[tuple[int | None, str]]:
+    """Split document content by form-feed or explicit <!-- page: N --> markers."""
+    if "\f" in content:
+        raw_pages = [p.strip() for p in content.split("\f") if p.strip()]
+        return [(idx, text) for idx, text in enumerate(raw_pages, start=1)]
 
-    paragraphs = [p.strip() for p in doc.content.split("\n\n") if p.strip()]
+    # Support explicit Markdown page comments: <!-- page: 2 -->
+    pages: list[tuple[int | None, str]] = []
+    current_page: int | None = 1 if is_pdf else None
+    buffer: list[str] = []
+    saw_explicit_marker = False
+
+    for line in content.splitlines():
+        marker = _EXPLICIT_PAGE_MARKER_RE.match(line)
+        if marker:
+            saw_explicit_marker = True
+            existing = "\n".join(buffer).strip()
+            if existing:
+                pages.append((current_page, existing))
+            buffer = []
+            parsed_page = int(marker.group(1))
+            current_page = parsed_page if parsed_page >= 1 else 1
+        else:
+            buffer.append(line)
+
+    trailing = "\n".join(buffer).strip()
+    if trailing:
+        pages.append((current_page, trailing))
+
+    if saw_explicit_marker or is_pdf:
+        return pages
+    return [(None, content.strip())]
+
+
+def _split_markdown_sections(text: str) -> list[tuple[str | None, str]]:
+    """Split Markdown text into heading-bounded sections preserving heading hierarchy."""
+    sections: list[tuple[str | None, str]] = []
+    heading_stack: list[tuple[int, str]] = []
+    current_lines: list[str] = []
+    current_section: str | None = None
+    in_code_fence = False
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            current_lines.append(line)
+            continue
+
+        heading_match = None if in_code_fence else _MARKDOWN_HEADING_RE.match(stripped)
+        if heading_match:
+            existing = "\n".join(current_lines).strip()
+            if existing:
+                sections.append((current_section, existing))
+
+            level = len(heading_match.group(1))
+            heading_text = heading_match.group(2).strip()
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            heading_stack.append((level, heading_text))
+            current_section = " > ".join(title for _, title in heading_stack)
+            current_lines = [line]
+        else:
+            current_lines.append(line)
+
+    trailing = "\n".join(current_lines).strip()
+    if trailing:
+        sections.append((current_section, trailing))
+    return sections
+
+
+def _chunk_section_text(
+    text: str,
+    *,
+    chunk_size: int,
+    chunk_overlap: int,
+) -> list[str]:
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
     raw_chunks: list[str] = []
     current = ""
 
@@ -366,18 +452,57 @@ def chunk_document(
 
     if current:
         raw_chunks.append(current)
+    return raw_chunks
 
-    return [
-        DocumentChunk(
-            chunk_id=f"{doc.doc_id}#chunk-{idx}",
-            doc_id=doc.doc_id,
-            title=doc.title,
-            content=text,
-            chunk_index=idx,
-            tenant_id=doc.tenant_id,
-            data_subject_id=doc.data_subject_id,
-            trust_level=doc.trust_level,
-            metadata=dict(doc.metadata),
-        )
-        for idx, text in enumerate(raw_chunks)
-    ]
+
+def chunk_document(
+    doc: Document,
+    *,
+    chunk_size: int = 600,
+    chunk_overlap: int = 100,
+) -> list[DocumentChunk]:
+    """Split a document into heading- and page-aware chunks preserving all security metadata."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive.")
+    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap must satisfy 0 <= chunk_overlap < chunk_size.")
+
+    is_pdf = doc.metadata.get("file_type") == "pdf" or str(
+        doc.metadata.get("source_file") or ""
+    ).lower().endswith(".pdf")
+
+    chunks: list[DocumentChunk] = []
+    chunk_idx = 0
+
+    for page_num, page_text in _split_into_pages(doc.content, is_pdf=is_pdf):
+        sections = _split_markdown_sections(page_text)
+        for section_path, section_text in sections:
+            for piece in _chunk_section_text(
+                section_text,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            ):
+                chunk_meta = dict(doc.metadata)
+                if section_path is not None:
+                    chunk_meta["section"] = section_path
+                if page_num is not None:
+                    chunk_meta["page"] = page_num
+
+                chunks.append(
+                    DocumentChunk(
+                        chunk_id=f"{doc.doc_id}#chunk-{chunk_idx}",
+                        doc_id=doc.doc_id,
+                        title=doc.title,
+                        content=piece,
+                        chunk_index=chunk_idx,
+                        section=section_path,
+                        page=page_num,
+                        tenant_id=doc.tenant_id,
+                        data_subject_id=doc.data_subject_id,
+                        trust_level=doc.trust_level,
+                        metadata=chunk_meta,
+                    )
+                )
+                chunk_idx += 1
+
+    return chunks

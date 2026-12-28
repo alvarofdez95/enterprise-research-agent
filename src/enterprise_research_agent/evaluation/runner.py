@@ -6,7 +6,12 @@ import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from enterprise_research_agent.config import LLMProvider, Settings, get_settings
+from enterprise_research_agent.config import (
+    EmbeddingsProvider,
+    LLMProvider,
+    Settings,
+    get_settings,
+)
 from enterprise_research_agent.evaluation.models import (
     CategoryMetrics,
     EvalCase,
@@ -281,6 +286,8 @@ async def evaluate_dataset(
             mode=active_mode,
             llm_provider=active_llm.provider,
             llm_model=active_llm.model,
+            embeddings_provider=active_settings.embeddings_provider,
+            rerank_enabled=active_settings.rag_rerank_enabled,
             judge_enabled=enable_judge,
             judge_model=judge_model_label,
             total_cases=0,
@@ -462,6 +469,8 @@ async def evaluate_dataset(
         mode=active_mode,
         llm_provider=active_llm.provider,
         llm_model=active_llm.model,
+        embeddings_provider=active_settings.embeddings_provider,
+        rerank_enabled=active_settings.rag_rerank_enabled,
         judge_enabled=enable_judge,
         judge_model=judge_model_label,
         total_cases=total,
@@ -544,6 +553,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional LLM model name override for this evaluation run.",
     )
     parser.add_argument(
+        "--embeddings-provider",
+        choices=("hash", "openai", "local"),
+        default=None,
+        help="Optional RAG embeddings provider override (hash, openai, or local).",
+    )
+    parser.add_argument(
+        "--rerank",
+        action="store_true",
+        help="Enable optional RAG reranking over RRF candidate chunks.",
+    )
+    parser.add_argument(
         "--judge",
         action="store_true",
         help="Enable structured groundedness/faithfulness evaluation via LLM judge.",
@@ -590,6 +610,8 @@ def _resolve_eval_settings(
     *,
     provider_override: LLMProvider | None = None,
     model_override: str | None = None,
+    embeddings_provider_override: EmbeddingsProvider | None = None,
+    rerank_override: bool = False,
 ) -> Settings:
     base = get_settings()
     updates: dict[str, object] = {}
@@ -597,6 +619,10 @@ def _resolve_eval_settings(
         updates["llm_provider"] = provider_override
     if model_override is not None:
         updates["llm_model"] = model_override
+    if embeddings_provider_override is not None:
+        updates["embeddings_provider"] = embeddings_provider_override
+    if rerank_override:
+        updates["rag_rerank_enabled"] = True
     if not updates:
         return base
     return Settings.model_validate({**base.model_dump(), **updates})
@@ -609,6 +635,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = _resolve_eval_settings(
             provider_override=args.provider,
             model_override=args.model,
+            embeddings_provider_override=args.embeddings_provider,
+            rerank_override=args.rerank,
         )
     except Exception as exc:
         print(f"Configuration error: {exc}")

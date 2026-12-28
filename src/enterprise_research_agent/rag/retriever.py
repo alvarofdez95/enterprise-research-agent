@@ -12,24 +12,29 @@ from enterprise_research_agent.rag.models import (
     ErasureRecord,
     ScoredChunk,
 )
+from enterprise_research_agent.rag.reranker import ChunkReranker
 from enterprise_research_agent.rag.store import InMemoryHybridStore, VectorStore
 
 
 class RAGRetriever:
-    """Facade combining an EmbeddingProvider with a metadata-aware VectorStore."""
+    """Facade combining an EmbeddingProvider, RRF VectorStore, and optional ChunkReranker."""
 
     def __init__(
         self,
         *,
         embeddings: EmbeddingProvider | None = None,
         store: VectorStore | None = None,
+        reranker: ChunkReranker | None = None,
         chunk_size: int = 600,
         chunk_overlap: int = 100,
+        rerank_candidate_multiplier: int = 3,
     ) -> None:
         self.embeddings: EmbeddingProvider = embeddings or HashEmbeddings()
         self.store: VectorStore = store or InMemoryHybridStore()
+        self.reranker: ChunkReranker | None = reranker
         self._chunk_size = chunk_size
         self._chunk_overlap = chunk_overlap
+        self._rerank_candidate_multiplier = max(1, rerank_candidate_multiplier)
 
     async def ingest_documents(self, documents: Sequence[Document]) -> int:
         """Chunk, embed, and upsert documents into the underlying vector store."""
@@ -46,7 +51,14 @@ class RAGRetriever:
             return 0
 
         vectors = await self.embeddings.embed_texts(
-            [f"{chunk.title}\n{chunk.content}" for chunk in chunks]
+            [
+                (
+                    f"{chunk.title}\n{chunk.section}\n{chunk.content}"
+                    if chunk.section
+                    else f"{chunk.title}\n{chunk.content}"
+                )
+                for chunk in chunks
+            ]
         )
         return await self.store.upsert(chunks, vectors)
 
@@ -78,9 +90,19 @@ class RAGRetriever:
         top_k: int = 5,
         tenant_id: str | None = None,
     ) -> list[ScoredChunk]:
-        """Embed the query and fetch tenant-visible top-k chunks."""
+        """Embed the query, fetch RRF-ranked tenant-visible chunks, and optionally rerank."""
         vectors = await self.embeddings.embed_texts([query])
-        return await self.store.search(query, vectors[0], top_k=top_k, tenant_id=tenant_id)
+        if self.reranker is None:
+            return await self.store.search(query, vectors[0], top_k=top_k, tenant_id=tenant_id)
+
+        candidate_k = max(top_k * self._rerank_candidate_multiplier, top_k + 5)
+        candidates = await self.store.search(
+            query,
+            vectors[0],
+            top_k=candidate_k,
+            tenant_id=tenant_id,
+        )
+        return await self.reranker.rerank(query, candidates, top_k=top_k)
 
     async def erase_data_subject(
         self,
