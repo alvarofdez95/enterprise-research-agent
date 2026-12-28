@@ -67,6 +67,7 @@ function makeFinalResponse(runId: string, query: string): ResearchResponse {
       valid_cited_ids: ["E1", "E2"],
     },
     total_tokens: 610,
+    estimated_cost_usd: 0,
     steps_executed: 4,
     tool_calls_executed: 2,
     total_duration_ms: 210,

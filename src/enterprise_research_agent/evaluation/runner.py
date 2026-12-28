@@ -26,6 +26,10 @@ from enterprise_research_agent.llm.errors import LLMStructuredOutputError
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.mock import MockLLM
 from enterprise_research_agent.llm.protocol import LLMClient
+from enterprise_research_agent.observability.pricing import DEFAULT_MODEL_PRICING_PER_1M_USD
+from enterprise_research_agent.observability.pricing import (
+    estimate_token_cost_usd as _shared_estimate_token_cost_usd,
+)
 from enterprise_research_agent.schemas.llm import LLMMessage, LLMUsage
 from enterprise_research_agent.schemas.research import (
     DEFAULT_AI_TRANSPARENCY_NOTICE,
@@ -38,19 +42,8 @@ from enterprise_research_agent.services.evidence import build_evidence_context
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
 
-# Approximate USD rates per 1M tokens (input_usd, output_usd) for cost reporting.
-MODEL_PRICING_PER_1M_USD: tuple[tuple[str, tuple[float, float]], ...] = (
-    ("claude-sonnet-4", (3.0, 15.0)),
-    ("claude-3-5-sonnet", (3.0, 15.0)),
-    ("claude-haiku-4", (1.0, 5.0)),
-    ("claude-3-5-haiku", (0.8, 4.0)),
-    ("claude-opus-4", (15.0, 75.0)),
-    ("gpt-4o-mini", (0.15, 0.60)),
-    ("gpt-4o", (2.50, 10.0)),
-    ("gpt-4.1-mini", (0.40, 1.60)),
-    ("gpt-4.1", (2.00, 8.00)),
-)
-_DEFAULT_PAID_PRICING_PER_1M_USD: tuple[float, float] = (3.0, 15.0)
+# Backward-compatible alias backed by observability.pricing single source of truth.
+MODEL_PRICING_PER_1M_USD = DEFAULT_MODEL_PRICING_PER_1M_USD
 
 GROUNDEDNESS_JUDGE_SYSTEM_PROMPT = (
     "You are an independent faithfulness judge auditing an enterprise research report. "
@@ -83,17 +76,13 @@ def estimate_token_cost_usd(
     input_tokens: int,
     output_tokens: int,
 ) -> float:
-    """Estimate USD cost for token consumption (0.0 for offline mock and local Ollama)."""
-    if provider in {"mock", "ollama"}:
-        return 0.0
-    lowered = model.lower()
-    input_rate, output_rate = _DEFAULT_PAID_PRICING_PER_1M_USD
-    for prefix, rates in MODEL_PRICING_PER_1M_USD:
-        if prefix in lowered:
-            input_rate, output_rate = rates
-            break
-    cost = (input_tokens * input_rate + output_tokens * output_rate) / 1_000_000.0
-    return round(cost, 6)
+    """Estimate USD cost for token consumption (delegates to observability.pricing)."""
+    return _shared_estimate_token_cost_usd(
+        provider=provider,
+        model=model,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
 
 
 def _compute_routing_f1(expected: Sequence[ToolName], actual: Sequence[ToolName]) -> float:

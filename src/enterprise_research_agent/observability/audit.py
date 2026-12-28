@@ -9,6 +9,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from enterprise_research_agent.observability.sink import AuditSink
+from enterprise_research_agent.observability.tracing import current_trace_id
+
 AuditEventType = Literal[
     "run_started",
     "router_planned",
@@ -56,6 +59,19 @@ _SECRET_VALUE_RE = re.compile(
 
 AUDIT_LOGGER_NAME = "enterprise_research_agent.audit"
 
+_ACTIVE_AUDIT_SINK: AuditSink | None = None
+
+
+def set_audit_sink(sink: AuditSink | None) -> None:
+    """Register or clear the active durable AuditSink receiving all emitted audit events."""
+    global _ACTIVE_AUDIT_SINK
+    _ACTIVE_AUDIT_SINK = sink
+
+
+def get_audit_sink() -> AuditSink | None:
+    """Return the currently active AuditSink, or None when disabled."""
+    return _ACTIVE_AUDIT_SINK
+
 
 def redact_audit_details(details: Mapping[str, AuditValue]) -> dict[str, AuditValue]:
     """Mask sensitive credential keys or secret patterns before emitting audit records."""
@@ -78,6 +94,7 @@ class AuditEvent(BaseModel):
 
     event_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     run_id: str = Field(min_length=1)
+    trace_id: str | None = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     event_type: AuditEventType
     node: str = Field(min_length=1)
@@ -93,15 +110,19 @@ def emit_audit_event(
     event_type: AuditEventType,
     node: str,
     tenant_id: str | None = None,
+    trace_id: str | None = None,
     duration_ms: float = 0.0,
     status: AuditStatus = "ok",
     details: Mapping[str, AuditValue] | None = None,
     logger: logging.Logger | None = None,
+    sink: AuditSink | None = None,
 ) -> AuditEvent:
-    """Create, redact, and log a single-line JSON audit event."""
+    """Create, redact, log, and optionally persist a single-line JSON audit event."""
     safe_details = redact_audit_details(details or {})
+    resolved_trace_id = trace_id if trace_id is not None else current_trace_id()
     event = AuditEvent(
         run_id=run_id,
+        trace_id=resolved_trace_id,
         event_type=event_type,
         node=node,
         tenant_id=tenant_id,
@@ -118,6 +139,13 @@ def emit_audit_event(
         target_logger.warning(payload)
     else:
         target_logger.info(payload)
+
+    target_sink = sink if sink is not None else _ACTIVE_AUDIT_SINK
+    if target_sink is not None:
+        try:
+            target_sink.write(event)
+        except Exception:
+            target_logger.warning("Failed to persist audit event %s to sink.", event.event_id)
 
     return event
 

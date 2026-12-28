@@ -69,6 +69,7 @@ function makeResearchResult(overrides: Partial<ResearchResponse> = {}): Research
       valid_cited_ids: ["E1", "E2", "E3"],
     },
     total_tokens: 840,
+    estimated_cost_usd: 0,
     steps_executed: 4,
     tool_calls_executed: 3,
     total_duration_ms: 190,

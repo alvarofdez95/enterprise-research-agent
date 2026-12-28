@@ -92,6 +92,7 @@ function makeResultWithAudit(): ResearchResponse {
       valid_cited_ids: ["E1"],
     },
     total_tokens: 1018,
+    estimated_cost_usd: 0,
     steps_executed: 4,
     tool_calls_executed: 2,
     total_duration_ms: 195,

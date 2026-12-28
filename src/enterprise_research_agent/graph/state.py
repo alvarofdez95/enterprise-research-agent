@@ -18,6 +18,7 @@ class ToolTaskState(TypedDict):
     """Input payload dispatched to each parallel tool worker via LangGraph Send."""
 
     run_id: str
+    trace_id: str
     tool_name: ToolName
     sub_query: str
     tenant_id: str | None
@@ -27,6 +28,7 @@ class ResearchState(TypedDict):
     """Shared state flowing through router, parallel workers, fusion, synthesis, and validation."""
 
     run_id: str
+    trace_id: str
     query: str
     tenant_id: str | None
     plan: ResearchPlan | None
