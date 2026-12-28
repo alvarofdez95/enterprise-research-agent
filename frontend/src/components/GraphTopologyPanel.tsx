@@ -86,6 +86,16 @@ function buildEdgePath(
     return `M ${x1} ${src.y + yOffset} Q ${midX} ${src.y + curveOffset} ${x2} ${dst.y + yOffset}`;
   }
 
+  // Upward back-edge returning to an earlier layer (e.g. plan_followup -> execute_tool)
+  if (src.layer > dst.layer) {
+    const goRight = src.x >= dst.x;
+    const startX = goRight ? src.x + src.width / 2 : src.x - src.width / 2;
+    const endX = goRight ? dst.x + dst.width / 2 : dst.x - dst.width / 2;
+    const ctrlX = goRight ? Math.max(startX, endX) + 56 : Math.min(startX, endX) - 56;
+    const midY = (src.y + dst.y) / 2;
+    return `M ${startX} ${src.y} Q ${ctrlX} ${midY} ${endX} ${dst.y}`;
+  }
+
   // Long downward shortcut skipping a layer (e.g. router -> fuse_evidence bypassing execute_tool)
   if (dst.layer - src.layer > 1 && Math.abs(src.x - dst.x) < 1) {
     const startX = src.x - src.width / 2;

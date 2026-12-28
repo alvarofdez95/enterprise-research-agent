@@ -8,6 +8,7 @@ from enterprise_research_agent.schemas.llm import LLMUsage
 from enterprise_research_agent.schemas.research import (
     ConversationTurn,
     Evidence,
+    ResearchDepth,
     ResearchPlan,
     ResearchReport,
     ToolName,
@@ -31,10 +32,13 @@ class ResearchState(TypedDict):
     run_id: str
     trace_id: str
     query: str
+    depth: ResearchDepth
+    research_round: int
     tenant_id: str | None
     conversation_id: str | None
     conversation_history: list[ConversationTurn]
     plan: ResearchPlan | None
+    active_plan: ResearchPlan | None
     raw_evidence: Annotated[list[Evidence], operator.add]
     fused_evidence: list[Evidence]
     report: ResearchReport | None

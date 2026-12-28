@@ -92,6 +92,7 @@ export function extractStageTokenMetrics(auditTrail: readonly AuditEvent[]): Sta
     }
     if (
       event.event_type !== "router_planned" &&
+      event.event_type !== "deep_round_planned" &&
       event.event_type !== "report_synthesized" &&
       event.event_type !== "report_repaired"
     ) {
@@ -258,6 +259,7 @@ export function formatNodeDisplayLabel(node: string): string {
   if (node === "synthesize") return "Synthesize";
   if (node === "validate_citations") return "Validate Citations";
   if (node === "repair_report") return "Repair Report";
+  if (node === "plan_followup") return "Plan Follow-up";
   if (node === "orchestrator") return "Orchestrator";
   return node;
 }

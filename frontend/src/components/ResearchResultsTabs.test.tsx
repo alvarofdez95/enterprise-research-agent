@@ -56,6 +56,8 @@ const MOCK_GRAPH_RESPONSE: GraphStructureResponse = {
 function makeResultWithAudit(): ResearchResponse {
   return {
     run_id: "run-tabs-1",
+    depth: "standard",
+    rounds_executed: 1,
     query: "Compare Q4 revenue with retention policy",
     plan: {
       query: "Compare Q4 revenue with retention policy",

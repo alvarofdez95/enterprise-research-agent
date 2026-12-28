@@ -297,7 +297,7 @@ export interface components {
              * Event Type
              * @enum {string}
              */
-            event_type: "run_started" | "router_planned" | "tool_executed" | "tool_failed" | "tool_fallback_triggered" | "evidence_fused" | "report_synthesized" | "report_repaired" | "citations_validated" | "budget_exceeded" | "run_completed" | "rag_ingested" | "rag_store_empty" | "auth_denied" | "rate_limit_exceeded" | "api_error" | "sql_policy_violation" | "run_deleted" | "runs_purged" | "document_deleted" | "gdpr_erasure";
+            event_type: "run_started" | "router_planned" | "deep_round_planned" | "deep_research_stopped" | "tool_executed" | "tool_failed" | "tool_fallback_triggered" | "evidence_fused" | "report_synthesized" | "report_repaired" | "citations_validated" | "budget_exceeded" | "run_completed" | "rag_ingested" | "rag_store_empty" | "auth_denied" | "rate_limit_exceeded" | "api_error" | "sql_policy_violation" | "run_deleted" | "runs_purged" | "document_deleted" | "gdpr_erasure";
             /** Node */
             node: string;
             /** Tenant Id */
@@ -631,6 +631,8 @@ export interface components {
             sub_queries?: {
                 [key: string]: string;
             };
+            /** Sub Questions */
+            sub_questions?: string[];
             /** Reasoning */
             reasoning: string;
         };
@@ -677,6 +679,13 @@ export interface components {
              */
             conversation_id?: string | null;
             /**
+             * Depth
+             * @description Research execution depth: 'standard' executes a single pass; 'deep' decomposes sub-questions and runs a bounded follow-up round when limitations are detected.
+             * @default standard
+             * @enum {string}
+             */
+            depth: "standard" | "deep";
+            /**
              * Include Markdown
              * @default true
              */
@@ -698,6 +707,17 @@ export interface components {
             trace_id?: string | null;
             /** Conversation Id */
             conversation_id?: string | null;
+            /**
+             * Depth
+             * @default standard
+             * @enum {string}
+             */
+            depth: "standard" | "deep";
+            /**
+             * Rounds Executed
+             * @default 1
+             */
+            rounds_executed: number;
             /** Query */
             query: string;
             plan: components["schemas"]["ResearchPlan"];
@@ -764,6 +784,17 @@ export interface components {
             trace_id?: string | null;
             /** Conversation Id */
             conversation_id?: string | null;
+            /**
+             * Depth
+             * @default standard
+             * @enum {string}
+             */
+            depth: "standard" | "deep";
+            /**
+             * Rounds Executed
+             * @default 1
+             */
+            rounds_executed: number;
             /** Query */
             query: string;
             plan: components["schemas"]["ResearchPlan"];

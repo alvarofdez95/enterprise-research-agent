@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     # Operational and safety guardrails
     max_agent_steps: int = Field(default=8, ge=1, le=50)
     max_tools_per_query: int = Field(default=4, ge=1, le=10)
+    deep_research_max_rounds: int = Field(default=2, ge=1, le=5)
     max_tokens_budget: int = Field(default=16_000, ge=500, le=500_000)
     synthesis_max_tokens: int = Field(default=4096, ge=256, le=32_768)
     llm_timeout_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
@@ -216,6 +217,7 @@ class Settings(BaseSettings):
             "log_level": self.log_level,
             "max_agent_steps": self.max_agent_steps,
             "max_tools_per_query": self.max_tools_per_query,
+            "deep_research_max_rounds": self.deep_research_max_rounds,
             "max_tokens_budget": self.max_tokens_budget,
             "synthesis_max_tokens": self.synthesis_max_tokens,
             "llm_timeout_seconds": self.llm_timeout_seconds,

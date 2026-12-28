@@ -159,8 +159,8 @@ export function ResearchQueryForm({
           </div>
           {depth === "deep" && (
             <p className="mt-2 text-xs text-indigo-700">
-              Deep preference recorded. Multi-round backend iteration activates once F8 deep mode is
-              enabled on the API.
+              Deep mode decomposes the question into sub-questions and runs a bounded follow-up
+              round when report limitations are detected (governed by BudgetGuard).
             </p>
           )}
         </div>

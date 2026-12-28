@@ -207,4 +207,44 @@ describe("graphLayout", () => {
     const conditionalEdge = layout.edges.find((e) => e.id === "router->execute_tool");
     expect(conditionalEdge?.style).toBe("conditional");
   });
+
+  it("handles deep_round_planned tokens and plan_followup back-edges in graphLayout", () => {
+    const deepTrail: AuditEvent[] = [
+      ...SAMPLE_AUDIT_TRAIL.slice(0, 6),
+      {
+        event_id: "ev-deep-1",
+        run_id: "run-audit-1",
+        timestamp: "2026-12-28T09:00:00.210Z",
+        event_type: "deep_round_planned",
+        node: "plan_followup",
+        duration_ms: 18,
+        status: "ok",
+        details: { round: 2, total_tokens: 1218, provider: "mock", model: "claude-sonnet-4-6" },
+      },
+    ];
+    const stages = extractStageTokenMetrics(deepTrail);
+    expect(stages.at(-1)).toMatchObject({
+      node: "plan_followup",
+      label: "Plan Follow-up",
+      tokens: 200,
+      cumulativeTokens: 1218,
+    });
+
+    const deepGraph: GraphStructureResponse = {
+      nodes: [...SAMPLE_GRAPH.nodes, "fallback_tool", "plan_followup"],
+      edges: [
+        ...SAMPLE_GRAPH.edges,
+        ["fuse_evidence", "fallback_tool"],
+        ["fallback_tool", "fuse_evidence"],
+        ["validate_citations", "plan_followup"],
+        ["plan_followup", "execute_tool"],
+        ["plan_followup", "fuse_evidence"],
+      ],
+      mermaid: `${SAMPLE_GRAPH.mermaid}\n\tvalidate_citations -.-> plan_followup;\n\tplan_followup -.-> execute_tool;`,
+    };
+    const layout = buildGraphLayout(deepGraph);
+    expect(layout.nodes.find((n) => n.id === "plan_followup")?.label).toBe("Plan Follow-up");
+    const followupLoop = layout.edges.find((e) => e.id === "plan_followup->execute_tool");
+    expect(followupLoop?.isBackEdge).toBe(true);
+  });
 });

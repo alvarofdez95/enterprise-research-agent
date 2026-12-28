@@ -68,6 +68,8 @@ describe("citations helpers", () => {
   it("builds fallback Markdown when result.markdown is absent", () => {
     const sample: ResearchResponse = {
       run_id: "run-fallback-1",
+      depth: "standard",
+      rounds_executed: 1,
       query: "Audit SLA",
       plan: { query: "Audit SLA", tools: ["rag"], sub_queries: {}, reasoning: "RAG" },
       evidence: [

@@ -333,6 +333,7 @@ def create_app(
                 max_steps=active_settings.max_agent_steps,
                 max_tokens=active_settings.max_tokens_budget,
                 max_tool_calls=active_settings.max_tools_per_query,
+                max_rounds=active_settings.deep_research_max_rounds,
             )
             active_auth = auth_service or AuthService.from_settings(active_settings)
             active_limiter = rate_limiter or TenantRateLimiter(
@@ -365,6 +366,7 @@ def create_app(
                 budget_guard=active_guard,
                 tool_timeout_seconds=active_settings.tool_timeout_seconds,
                 synthesis_max_tokens=active_settings.synthesis_max_tokens,
+                max_deep_rounds=active_guard.max_rounds,
                 enable_fallback=active_settings.router_fallback_enabled,
                 metrics=active_metrics,
                 pricing_overrides=active_pricing,
@@ -794,6 +796,7 @@ def create_app(
 
         result = await run_research(
             payload.query,
+            depth=payload.depth,
             llm=runtime.llm,
             tools=runtime.tools,
             settings=runtime.settings,
@@ -824,6 +827,8 @@ def create_app(
             run_id=result.run_id,
             trace_id=result.trace_id,
             conversation_id=result.conversation_id,
+            depth=result.depth,
+            rounds_executed=result.rounds_executed,
             query=result.query,
             plan=result.plan,
             evidence=result.evidence,
@@ -879,6 +884,7 @@ def create_app(
         async def _sse_body() -> AsyncIterator[str]:
             async for event in stream_research(
                 payload.query,
+                depth=payload.depth,
                 llm=runtime.llm,
                 tools=runtime.tools,
                 settings=runtime.settings,
@@ -987,6 +993,8 @@ def create_app(
             run_id=record.run_id,
             trace_id=res.trace_id or None,
             conversation_id=res.conversation_id,
+            depth=res.depth,
+            rounds_executed=res.rounds_executed,
             tenant_id=record.tenant_id,
             status=record.status,
             created_at=record.created_at,

@@ -1000,6 +1000,8 @@
             "enum": [
               "run_started",
               "router_planned",
+              "deep_round_planned",
+              "deep_research_stopped",
               "tool_executed",
               "tool_failed",
               "tool_fallback_triggered",
@@ -1836,6 +1838,13 @@
             "type": "object",
             "title": "Sub Queries"
           },
+          "sub_questions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Sub Questions"
+          },
           "reasoning": {
             "type": "string",
             "minLength": 1,
@@ -1945,6 +1954,16 @@
             "title": "Conversation Id",
             "description": "Optional tenant-scoped conversation identifier enabling multi-turn follow-up memory."
           },
+          "depth": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "deep"
+            ],
+            "title": "Depth",
+            "description": "Research execution depth: 'standard' executes a single pass; 'deep' decomposes sub-questions and runs a bounded follow-up round when limitations are detected.",
+            "default": "standard"
+          },
           "include_markdown": {
             "type": "boolean",
             "title": "Include Markdown",
@@ -1990,6 +2009,21 @@
               }
             ],
             "title": "Conversation Id"
+          },
+          "depth": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "deep"
+            ],
+            "title": "Depth",
+            "default": "standard"
+          },
+          "rounds_executed": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Rounds Executed",
+            "default": 1
           },
           "query": {
             "type": "string",
@@ -2153,6 +2187,21 @@
               }
             ],
             "title": "Conversation Id"
+          },
+          "depth": {
+            "type": "string",
+            "enum": [
+              "standard",
+              "deep"
+            ],
+            "title": "Depth",
+            "default": "standard"
+          },
+          "rounds_executed": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Rounds Executed",
+            "default": 1
           },
           "query": {
             "type": "string",

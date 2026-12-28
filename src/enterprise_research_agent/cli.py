@@ -31,6 +31,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional tenant identifier propagated to retrieval tools.",
     )
     parser.add_argument(
+        "--depth",
+        choices=("standard", "deep"),
+        default="standard",
+        help="Research execution depth ('standard' single-pass or 'deep' multi-round).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="output_json",
@@ -80,7 +86,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         try:
             result = asyncio.run(
-                run_research(args.query, settings=settings, tenant_id=args.tenant_id)
+                run_research(
+                    args.query,
+                    depth=args.depth,
+                    settings=settings,
+                    tenant_id=args.tenant_id,
+                )
             )
         except BudgetExceededError as exc:
             print(f"Budget exceeded: {exc}")

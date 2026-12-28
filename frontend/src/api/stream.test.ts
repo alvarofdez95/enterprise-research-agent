@@ -17,6 +17,8 @@ function encodeSse(event: ResearchStreamEvent): string {
 function makeSampleResponse(runId = "run-stream-1"): ResearchResponse {
   return {
     run_id: runId,
+    depth: "standard",
+    rounds_executed: 1,
     query: "Compare Q4 revenue and SLA policy",
     plan: {
       query: "Compare Q4 revenue and SLA policy",
@@ -146,6 +148,7 @@ describe("streamResearchRequest", () => {
       token: "era_test_token",
       request: {
         query: "Compare Q4 revenue and SLA policy",
+        depth: "standard",
         include_markdown: true,
         include_audit_trail: true,
       },
@@ -178,7 +181,12 @@ describe("streamResearchRequest", () => {
       streamResearchRequest({
         baseUrl: "http://127.0.0.1:8000",
         token: "era_test_token",
-        request: { query: "test", include_markdown: true, include_audit_trail: true },
+        request: {
+          query: "test",
+          depth: "standard",
+          include_markdown: true,
+          include_audit_trail: true,
+        },
         onEvent: vi.fn(),
       }),
     ).rejects.toMatchObject({
@@ -219,7 +227,12 @@ describe("streamResearchRequest", () => {
       streamResearchRequest({
         baseUrl: "http://127.0.0.1:8000",
         token: "era_test_token",
-        request: { query: "test", include_markdown: true, include_audit_trail: true },
+        request: {
+          query: "test",
+          depth: "standard",
+          include_markdown: true,
+          include_audit_trail: true,
+        },
         onEvent,
       }),
     ).rejects.toSatisfy(
@@ -245,7 +258,12 @@ describe("streamResearchRequest", () => {
     const promise = streamResearchRequest({
       baseUrl: "http://127.0.0.1:8000",
       token: "era_test_token",
-      request: { query: "test", include_markdown: true, include_audit_trail: true },
+      request: {
+        query: "test",
+        depth: "standard",
+        include_markdown: true,
+        include_audit_trail: true,
+      },
       signal: controller.signal,
       onEvent: vi.fn(),
     });
@@ -278,7 +296,12 @@ describe("streamResearchRequest", () => {
       streamResearchRequest({
         baseUrl: "http://127.0.0.1:8000",
         token: "era_test_token",
-        request: { query: "test", include_markdown: true, include_audit_trail: true },
+        request: {
+          query: "test",
+          depth: "standard",
+          include_markdown: true,
+          include_audit_trail: true,
+        },
         onEvent: vi.fn(),
       }),
     ).rejects.toMatchObject({
