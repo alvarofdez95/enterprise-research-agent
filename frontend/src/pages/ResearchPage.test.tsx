@@ -156,8 +156,14 @@ describe("ResearchPage live streaming UI", () => {
       "Compare Q4 Enterprise Cloud revenue",
     );
 
-    // Disable all 4 sources -> validation prevents running with 0 sources.
-    for (const label of [/SQL Database/i, /Internal RAG/i, /Web Search/i, /MCP Tools/i]) {
+    // Disable all 5 sources -> validation prevents running with 0 sources.
+    for (const label of [
+      /SQL Database/i,
+      /Internal RAG/i,
+      /Web Search/i,
+      /MCP Tools/i,
+      /Confluence Wiki/i,
+    ]) {
       await user.click(screen.getByRole("button", { name: label }));
     }
     await user.click(screen.getByRole("button", { name: /Run research/i }));

@@ -9,6 +9,7 @@ from pydantic import SecretStr
 from enterprise_research_agent.config import Settings
 from enterprise_research_agent.tools import (
     BraveWebSearchBackend,
+    ConfluenceResearchTool,
     MCPResearchTool,
     RAGResearchTool,
     SafeSQLTool,
@@ -108,7 +109,8 @@ def test_tool_registry_factory_builds_configured_backends() -> None:
     assert isinstance(default_registry["rag"], RAGResearchTool)
     assert isinstance(default_registry["web_search"], WebSearchTool)
     assert isinstance(default_registry["mcp"], MCPResearchTool)
-    assert set(default_registry) == {"sql_query", "rag", "web_search", "mcp"}
+    assert isinstance(default_registry["confluence"], ConfluenceResearchTool)
+    assert set(default_registry) == {"sql_query", "rag", "web_search", "mcp", "confluence"}
 
     brave_tool = create_web_search_tool(
         Settings(

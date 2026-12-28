@@ -139,18 +139,22 @@ export function extractToolAuditSummaries(
 ): Map<ToolName, ToolAuditSummary> {
   const map = new Map<ToolName, ToolAuditSummary>();
   for (const event of auditTrail) {
-    if (event.event_type !== "tool_executed" && event.event_type !== "tool_failed") {
+    if (
+      event.event_type !== "tool_executed" &&
+      event.event_type !== "tool_failed" &&
+      event.event_type !== "tool_fallback_triggered"
+    ) {
       continue;
     }
     const candidate =
       readStringDetail(event.details, "tool") ??
-      (event.node.startsWith("execute_tool:") ? event.node.slice("execute_tool:".length) : null);
-    if (
-      candidate !== "sql_query" &&
-      candidate !== "rag" &&
-      candidate !== "web_search" &&
-      candidate !== "mcp"
-    ) {
+      readStringDetail(event.details, "fallback_tool") ??
+      (event.node.startsWith("execute_tool:")
+        ? event.node.slice("execute_tool:".length)
+        : event.node.startsWith("fallback_tool:")
+          ? event.node.slice("fallback_tool:".length)
+          : null);
+    if (!candidate) {
       continue;
     }
 
@@ -169,6 +173,9 @@ export function extractToolAuditSummaries(
 function normalizeGraphNodeId(node: string): string {
   if (node.startsWith("execute_tool:")) {
     return "execute_tool";
+  }
+  if (node.startsWith("fallback_tool:")) {
+    return "fallback_tool";
   }
   return node;
 }
@@ -238,9 +245,14 @@ export function formatNodeDisplayLabel(node: string): string {
   if (node === "__end__") return "End";
   if (node === "router") return "Router";
   if (node === "execute_tool") return "Execute Tool";
+  if (node === "fallback_tool") return "Fallback Tool";
   if (node.startsWith("execute_tool:")) {
     const suffix = node.slice("execute_tool:".length);
     return `Tool: ${suffix}`;
+  }
+  if (node.startsWith("fallback_tool:")) {
+    const suffix = node.slice("fallback_tool:".length);
+    return `Fallback: ${suffix}`;
   }
   if (node === "fuse_evidence") return "Fuse Evidence";
   if (node === "synthesize") return "Synthesize";

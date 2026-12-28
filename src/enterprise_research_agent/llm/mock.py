@@ -98,7 +98,20 @@ _ROUTING_RULES: tuple[tuple[ToolName, tuple[str, ...]], ...] = (
             "cuenta",
         ),
     ),
+    (
+        "confluence",
+        (
+            "confluence",
+            "wiki",
+            "runbook",
+            "postmortem",
+            "playbook",
+            "architecture decision",
+        ),
+    ),
 )
+
+_ADR_WORD_RE = re.compile(r"\badr(?:-\d+)?\b", re.IGNORECASE)
 
 
 def _estimate_tokens(text: str) -> int:
@@ -184,23 +197,60 @@ class MockLLM:
         return StructuredResult[TModel](parsed=validated, usage=usage, raw_text=raw_text)
 
     @staticmethod
-    def _build_heuristic_plan(query: str) -> ResearchPlan:
-        normalized = query.lower()
+    def _match_tools(text: str) -> list[ToolName]:
+        normalized = text.lower()
         selected: list[ToolName] = []
         for tool, keywords in _ROUTING_RULES:
             if any(keyword in normalized for keyword in keywords):
                 selected.append(tool)
+        if "confluence" not in selected and _ADR_WORD_RE.search(text):
+            selected.append("confluence")
+        return selected
+
+    @staticmethod
+    def _build_heuristic_plan(raw_user_message: str) -> ResearchPlan:
+        current_query = raw_user_message
+        prior_questions: list[str] = []
+        if "<conversation_history>" in raw_user_message:
+            match = re.search(
+                r"Current research question:\s*\n(.+?)(?:\n\nResolve any follow-up|\Z)",
+                raw_user_message,
+                flags=re.DOTALL,
+            )
+            if match:
+                current_query = match.group(1).strip()
+            prior_questions = [
+                q.strip()
+                for q in re.findall(
+                    r"<question>(.*?)</question>",
+                    raw_user_message,
+                    flags=re.DOTALL,
+                )
+                if q.strip()
+            ]
+
+        selected = MockLLM._match_tools(current_query)
+        inherited_context = False
+        if not selected and prior_questions:
+            selected = MockLLM._match_tools(" ".join(prior_questions))
+            inherited_context = bool(selected)
 
         if not selected:
             selected = ["rag", "web_search"]
 
-        sub_queries: dict[ToolName, str] = {tool: query for tool in selected}
-        reasoning = (
-            f"Deterministic offline routing selected {', '.join(selected)} "
-            f"based on query domain terms."
+        effective_sub_query = (
+            f"{prior_questions[-1]} | Follow-up: {current_query}"
+            if inherited_context and prior_questions
+            else current_query
+        )
+        sub_queries: dict[ToolName, str] = {tool: effective_sub_query for tool in selected}
+        reasoning = f"Deterministic offline routing selected {', '.join(selected)} " + (
+            "using prior conversation history context."
+            if inherited_context
+            else "based on query domain terms."
         )
         return ResearchPlan(
-            query=query or "general research query",
+            query=current_query or "general research query",
             tools=selected,
             sub_queries=sub_queries,
             reasoning=reasoning,

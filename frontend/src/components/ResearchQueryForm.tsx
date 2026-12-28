@@ -169,7 +169,7 @@ export function ResearchQueryForm({
           <legend className="text-xs font-semibold uppercase tracking-wide text-slate-500">
             Enabled sources ({enabledSources.length} / {ALL_RESEARCH_SOURCES.length})
           </legend>
-          <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-5">
             {RESEARCH_SOURCE_OPTIONS.map((source) => {
               const active = enabledSources.includes(source.id);
               return (

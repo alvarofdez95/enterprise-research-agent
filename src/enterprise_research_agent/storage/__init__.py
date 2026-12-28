@@ -1,5 +1,10 @@
-"""Persistence layer for research run history, retention sweeps, and export."""
+"""Persistent run storage, retention, GDPR erasure, and conversation memory."""
 
+from enterprise_research_agent.storage.conversations import (
+    ConversationStore,
+    ConversationTurn,
+    InMemoryConversationStore,
+)
 from enterprise_research_agent.storage.runs import (
     ExportFormat,
     PaginatedRuns,
@@ -15,7 +20,10 @@ from enterprise_research_agent.storage.runs import (
 )
 
 __all__ = [
+    "ConversationStore",
+    "ConversationTurn",
     "ExportFormat",
+    "InMemoryConversationStore",
     "PaginatedRuns",
     "PostgresRunStore",
     "RunErasureReceipt",

@@ -2,11 +2,15 @@
 
 import re
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-ToolName = Literal["web_search", "sql_query", "rag", "mcp"]
+TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_-]{1,63}$"
+BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
+    {"web_search", "sql_query", "rag", "mcp", "confluence"}
+)
+ToolName = Annotated[str, Field(pattern=TOOL_NAME_PATTERN)]
 SourceTrustLevel = Literal["verified_internal", "internal_unverified", "external_untrusted"]
 
 EVIDENCE_ID_PATTERN = r"^E[1-9]\d*$"
@@ -93,6 +97,16 @@ class Citation(BaseModel):
         if not stripped:
             raise ValueError("Citation claim cannot be blank.")
         return stripped
+
+
+class ConversationTurn(BaseModel):
+    """Compact auditable summary of a prior turn within a research conversation."""
+
+    run_id: str = Field(min_length=1)
+    query: str = Field(min_length=1)
+    executive_summary: str = Field(min_length=1)
+    tools_used: list[ToolName] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 class ResearchReport(BaseModel):

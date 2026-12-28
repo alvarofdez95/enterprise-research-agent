@@ -3,7 +3,7 @@
 import asyncio
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -44,6 +44,7 @@ from enterprise_research_agent.prompts.research import (
 from enterprise_research_agent.schemas.llm import LLMUsage
 from enterprise_research_agent.schemas.research import (
     DEFAULT_AI_TRANSPARENCY_NOTICE,
+    ConversationTurn,
     Evidence,
     ResearchPlan,
     ResearchReport,
@@ -61,12 +62,20 @@ from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.registry import close_tool_registry, create_tool_registry
 
 MAX_REPAIR_ATTEMPTS = 1
+DEFAULT_FALLBACK_ORDER: tuple[ToolName, ...] = (
+    "rag",
+    "confluence",
+    "web_search",
+    "mcp",
+    "sql_query",
+)
 
 StreamEventType = Literal[
     "run_started",
     "router_planned",
     "tool_executed",
     "tool_failed",
+    "tool_fallback_triggered",
     "evidence_fused",
     "report_token",
     "report_ready",
@@ -154,6 +163,7 @@ class ResearchRunResult(BaseModel):
 
     run_id: str
     trace_id: str = ""
+    conversation_id: str | None = None
     query: str
     plan: ResearchPlan
     evidence: list[Evidence] = Field(default_factory=list)
@@ -188,6 +198,8 @@ def build_research_graph(
     tool_timeout_seconds: float = 15.0,
     synthesis_max_tokens: int = 4096,
     max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
+    enable_fallback: bool = True,
+    fallback_order: Sequence[ToolName] | None = None,
     metrics: MetricsRegistry | None = None,
     pricing_overrides: Mapping[str, PricingRates] | None = None,
 ) -> CompiledStateGraph[ResearchState, None, Any, Any]:
@@ -195,6 +207,7 @@ def build_research_graph(
     if max_repair_attempts < 0:
         raise ValueError("max_repair_attempts must be non-negative.")
     guard = budget_guard or BudgetGuard()
+    active_fallback_order = tuple(fallback_order) if fallback_order else DEFAULT_FALLBACK_ORDER
 
     def _record_llm_usage(usage_entry: LLMUsage) -> float:
         cost = estimate_token_cost_usd(
@@ -228,7 +241,11 @@ def build_research_graph(
         ) as span:
             guard.check_steps(state["steps_executed"], upcoming_steps=1)
 
-            messages = build_router_messages(state["query"])
+            messages = build_router_messages(
+                state["query"],
+                available_tools=list(tools.keys()),
+                conversation_history=state["conversation_history"],
+            )
             result = await llm.generate_structured(messages, ResearchPlan)
             plan = result.parsed
 
@@ -412,6 +429,131 @@ def build_research_graph(
                 "audit_trail": [event],
             }
 
+    def _select_fallback_tool(state: ResearchState) -> ToolName | None:
+        plan = state["plan"]
+        tried = set(plan.tools) if plan is not None else set()
+        for candidate in active_fallback_order:
+            if candidate in tools and candidate not in tried:
+                return candidate
+        for registered_name in tools:
+            if registered_name not in tried:
+                return registered_name
+        return None
+
+    def route_after_fusion(state: ResearchState) -> str:
+        if (
+            enable_fallback
+            and not state["fused_evidence"]
+            and not state["fallback_attempted"]
+            and _select_fallback_tool(state) is not None
+        ):
+            return "fallback_tool"
+        return "synthesize"
+
+    async def fallback_tool_node(state: ResearchState) -> dict[str, Any]:
+        started = time.perf_counter()
+        trace_id = state["trace_id"]
+        fallback_name = _select_fallback_tool(state)
+        original_tools = ",".join(state["plan"].tools) if state["plan"] is not None else ""
+        if fallback_name is None:
+            return {"fallback_attempted": True}
+
+        with start_node_span(
+            f"research.node.fallback_tool.{fallback_name}",
+            trace_id=trace_id,
+            attributes={
+                "era.run_id": state["run_id"],
+                "era.node": f"fallback_tool:{fallback_name}",
+                "era.tool": fallback_name,
+                "era.tenant_id": state["tenant_id"],
+            },
+        ) as span:
+            try:
+                guard.check_tool_calls(state["tool_calls_executed"], upcoming_tool_calls=1)
+            except BudgetExceededError as exc:
+                duration_ms = (time.perf_counter() - started) * 1000.0
+                event = emit_audit_event(
+                    run_id=state["run_id"],
+                    trace_id=trace_id,
+                    event_type="tool_fallback_triggered",
+                    node=f"fallback_tool:{fallback_name}",
+                    tenant_id=state["tenant_id"],
+                    duration_ms=duration_ms,
+                    status="warning",
+                    details={
+                        "original_tools": original_tools,
+                        "fallback_tool": fallback_name,
+                        "skipped_reason": str(exc),
+                        "evidence_count": 0,
+                    },
+                )
+                return {"fallback_attempted": True, "audit_trail": [event]}
+
+            tool = tools[fallback_name]
+            try:
+                async with asyncio.timeout(tool_timeout_seconds):
+                    items = await tool.run(state["query"], tenant_id=state["tenant_id"])
+            except Exception as exc:
+                duration_ms = (time.perf_counter() - started) * 1000.0
+                span.record_error(exc)
+                if metrics is not None:
+                    metrics.record_tool_execution(
+                        tool=fallback_name,
+                        duration_ms=duration_ms,
+                        status="error",
+                    )
+                message = f"Fallback tool '{fallback_name}' failed: {exc}"
+                event = emit_audit_event(
+                    run_id=state["run_id"],
+                    trace_id=trace_id,
+                    event_type="tool_fallback_triggered",
+                    node=f"fallback_tool:{fallback_name}",
+                    tenant_id=state["tenant_id"],
+                    duration_ms=duration_ms,
+                    status="warning",
+                    details={
+                        "original_tools": original_tools,
+                        "fallback_tool": fallback_name,
+                        "evidence_count": 0,
+                        "error": str(exc),
+                    },
+                )
+                return {
+                    "fallback_attempted": True,
+                    "errors": [message],
+                    "tool_calls_executed": 1,
+                    "audit_trail": [event],
+                }
+
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            span.set_attribute("era.evidence_count", len(items))
+            if metrics is not None:
+                metrics.record_tool_execution(
+                    tool=fallback_name,
+                    duration_ms=duration_ms,
+                    status="ok",
+                )
+            event = emit_audit_event(
+                run_id=state["run_id"],
+                trace_id=trace_id,
+                event_type="tool_fallback_triggered",
+                node=f"fallback_tool:{fallback_name}",
+                tenant_id=state["tenant_id"],
+                duration_ms=duration_ms,
+                status="ok" if items else "warning",
+                details={
+                    "original_tools": original_tools,
+                    "fallback_tool": fallback_name,
+                    "evidence_count": len(items),
+                },
+            )
+            return {
+                "raw_evidence": items,
+                "fallback_attempted": True,
+                "tool_calls_executed": 1,
+                "audit_trail": [event],
+            }
+
     def fuse_evidence_node(state: ResearchState) -> dict[str, Any]:
         started = time.perf_counter()
         trace_id = state["trace_id"]
@@ -464,6 +606,7 @@ def build_research_graph(
                 state["query"],
                 state["fused_evidence"],
                 errors=state["errors"],
+                conversation_history=state["conversation_history"],
             )
             result = await llm.generate_structured(
                 messages,
@@ -628,6 +771,7 @@ def build_research_graph(
     )
     builder.add_node("router", router_node)
     builder.add_node("execute_tool", execute_tool_node, input_schema=ToolTaskState)
+    builder.add_node("fallback_tool", fallback_tool_node)
     builder.add_node("fuse_evidence", fuse_evidence_node)
     builder.add_node("synthesize", synthesize_node)
     builder.add_node("validate_citations", validate_citations_node)
@@ -640,7 +784,12 @@ def build_research_graph(
         ["execute_tool", "fuse_evidence"],
     )
     builder.add_edge("execute_tool", "fuse_evidence")
-    builder.add_edge("fuse_evidence", "synthesize")
+    builder.add_conditional_edges(
+        "fuse_evidence",
+        route_after_fusion,
+        {"fallback_tool": "fallback_tool", "synthesize": "synthesize"},
+    )
+    builder.add_edge("fallback_tool", "fuse_evidence")
     builder.add_edge("synthesize", "validate_citations")
     builder.add_conditional_edges(
         "validate_citations",
@@ -659,6 +808,8 @@ async def run_research(
     tools: Mapping[ToolName, ResearchTool] | None = None,
     settings: Settings | None = None,
     tenant_id: str | None = None,
+    conversation_id: str | None = None,
+    conversation_history: Sequence[ConversationTurn] = (),
     budget_guard: BudgetGuard | None = None,
     graph: CompiledStateGraph[ResearchState, None, Any, Any] | None = None,
     run_id: str | None = None,
@@ -694,6 +845,7 @@ async def run_research(
             budget_guard=active_guard,
             tool_timeout_seconds=active_settings.tool_timeout_seconds,
             synthesis_max_tokens=active_settings.synthesis_max_tokens,
+            enable_fallback=active_settings.router_fallback_enabled,
             metrics=metrics,
             pricing_overrides=active_pricing,
         )
@@ -733,6 +885,8 @@ async def run_research(
             "trace_id": active_trace_id,
             "query": query,
             "tenant_id": tenant_id,
+            "conversation_id": conversation_id,
+            "conversation_history": list(conversation_history),
             "plan": None,
             "raw_evidence": [],
             "fused_evidence": [],
@@ -742,6 +896,7 @@ async def run_research(
             "errors": [],
             "steps_executed": 0,
             "tool_calls_executed": 0,
+            "fallback_attempted": False,
             "repair_attempts": 0,
             "audit_trail": [start_event],
         }
@@ -808,6 +963,7 @@ async def run_research(
         return ResearchRunResult(
             run_id=active_run_id,
             trace_id=active_trace_id,
+            conversation_id=conversation_id,
             query=query,
             plan=plan,
             evidence=final_state["fused_evidence"],
@@ -831,6 +987,8 @@ async def stream_research(
     tools: Mapping[ToolName, ResearchTool] | None = None,
     settings: Settings | None = None,
     tenant_id: str | None = None,
+    conversation_id: str | None = None,
+    conversation_history: Sequence[ConversationTurn] = (),
     budget_guard: BudgetGuard | None = None,
     graph: CompiledStateGraph[ResearchState, None, Any, Any] | None = None,
     run_id: str | None = None,
@@ -869,6 +1027,7 @@ async def stream_research(
             budget_guard=active_guard,
             tool_timeout_seconds=active_settings.tool_timeout_seconds,
             synthesis_max_tokens=active_settings.synthesis_max_tokens,
+            enable_fallback=active_settings.router_fallback_enabled,
             metrics=metrics,
             pricing_overrides=active_pricing,
         )
@@ -908,6 +1067,8 @@ async def stream_research(
             "trace_id": active_trace_id,
             "query": query,
             "tenant_id": tenant_id,
+            "conversation_id": conversation_id,
+            "conversation_history": list(conversation_history),
             "plan": None,
             "raw_evidence": [],
             "fused_evidence": [],
@@ -917,6 +1078,7 @@ async def stream_research(
             "errors": [],
             "steps_executed": 0,
             "tool_calls_executed": 0,
+            "fallback_attempted": False,
             "repair_attempts": 0,
             "audit_trail": [start_event],
         }
@@ -990,6 +1152,12 @@ async def stream_research(
                                 event_type=tool_event_type,
                                 data=dict(audit.details),
                             )
+                        elif node_name == "fallback_tool":
+                            yield _stream_event_from_audit(
+                                audit,
+                                event_type="tool_fallback_triggered",
+                                data=dict(audit.details),
+                            )
                         elif node_name == "fuse_evidence":
                             yield _stream_event_from_audit(
                                 audit,
@@ -1058,6 +1226,7 @@ async def stream_research(
             result = ResearchRunResult(
                 run_id=active_run_id,
                 trace_id=active_trace_id,
+                conversation_id=conversation_id,
                 query=query,
                 plan=plan,
                 evidence=fused_evidence,
@@ -1078,6 +1247,7 @@ async def stream_research(
             result_payload: dict[str, Any] = {
                 "run_id": result.run_id,
                 "trace_id": result.trace_id,
+                "conversation_id": result.conversation_id,
                 "query": result.query,
                 "plan": result.plan.model_dump(mode="json"),
                 "evidence": [ev.model_dump(mode="json") for ev in result.evidence],

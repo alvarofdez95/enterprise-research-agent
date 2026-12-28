@@ -297,7 +297,7 @@ export interface components {
              * Event Type
              * @enum {string}
              */
-            event_type: "run_started" | "router_planned" | "tool_executed" | "tool_failed" | "evidence_fused" | "report_synthesized" | "report_repaired" | "citations_validated" | "budget_exceeded" | "run_completed" | "rag_ingested" | "rag_store_empty" | "auth_denied" | "rate_limit_exceeded" | "api_error" | "sql_policy_violation" | "run_deleted" | "runs_purged" | "document_deleted" | "gdpr_erasure";
+            event_type: "run_started" | "router_planned" | "tool_executed" | "tool_failed" | "tool_fallback_triggered" | "evidence_fused" | "report_synthesized" | "report_repaired" | "citations_validated" | "budget_exceeded" | "run_completed" | "rag_ingested" | "rag_store_empty" | "auth_denied" | "rate_limit_exceeded" | "api_error" | "sql_policy_violation" | "run_deleted" | "runs_purged" | "document_deleted" | "gdpr_erasure";
             /** Node */
             node: string;
             /** Tenant Id */
@@ -463,11 +463,8 @@ export interface components {
         Evidence: {
             /** Evidence Id */
             evidence_id: string;
-            /**
-             * Source Type
-             * @enum {string}
-             */
-            source_type: "web_search" | "sql_query" | "rag" | "mcp";
+            /** Source Type */
+            source_type: string;
             /** Title */
             title: string;
             /** Content */
@@ -629,7 +626,7 @@ export interface components {
             /** Query */
             query: string;
             /** Tools */
-            tools: ("web_search" | "sql_query" | "rag" | "mcp")[];
+            tools: string[];
             /** Sub Queries */
             sub_queries?: {
                 [key: string]: string;
@@ -675,6 +672,11 @@ export interface components {
              */
             tenant_id?: string | null;
             /**
+             * Conversation Id
+             * @description Optional tenant-scoped conversation identifier enabling multi-turn follow-up memory.
+             */
+            conversation_id?: string | null;
+            /**
              * Include Markdown
              * @default true
              */
@@ -694,6 +696,8 @@ export interface components {
             run_id: string;
             /** Trace Id */
             trace_id?: string | null;
+            /** Conversation Id */
+            conversation_id?: string | null;
             /** Query */
             query: string;
             plan: components["schemas"]["ResearchPlan"];
@@ -758,6 +762,8 @@ export interface components {
             run_id: string;
             /** Trace Id */
             trace_id?: string | null;
+            /** Conversation Id */
+            conversation_id?: string | null;
             /** Query */
             query: string;
             plan: components["schemas"]["ResearchPlan"];

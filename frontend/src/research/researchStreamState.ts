@@ -16,6 +16,7 @@ export const ALL_RESEARCH_SOURCES: readonly ToolName[] = [
   "rag",
   "web_search",
   "mcp",
+  "confluence",
 ] as const;
 
 export interface SourceOptionMeta {
@@ -49,6 +50,12 @@ export const RESEARCH_SOURCE_OPTIONS: readonly SourceOptionMeta[] = [
     label: "MCP Tools",
     shortLabel: "MCP",
     description: "Policy-governed enterprise connectors via MCP.",
+  },
+  {
+    id: "confluence",
+    label: "Confluence Wiki",
+    shortLabel: "Wiki",
+    description: "Policy-governed ADRs, runbooks, and engineering playbooks.",
   },
 ] as const;
 
@@ -224,20 +231,15 @@ function transitionActivePhases(
 }
 
 function readToolName(event: ResearchStreamEvent): ToolName | null {
-  const candidate = event.data?.tool ?? event.details.tool;
-  if (
-    candidate === "web_search" ||
-    candidate === "sql_query" ||
-    candidate === "rag" ||
-    candidate === "mcp"
-  ) {
-    return candidate;
+  const candidate = event.data?.tool ?? event.details.tool ?? event.details.fallback_tool;
+  if (typeof candidate === "string" && candidate.trim()) {
+    return candidate.trim();
   }
   if (event.node.startsWith("execute_tool:")) {
-    const suffix = event.node.slice("execute_tool:".length);
-    if (suffix === "web_search" || suffix === "sql_query" || suffix === "rag" || suffix === "mcp") {
-      return suffix;
-    }
+    return event.node.slice("execute_tool:".length) || null;
+  }
+  if (event.node.startsWith("fallback_tool:")) {
+    return event.node.slice("fallback_tool:".length) || null;
   }
   return null;
 }
@@ -321,7 +323,8 @@ function applyStreamEvent(
     }
 
     case "tool_executed":
-    case "tool_failed": {
+    case "tool_failed":
+    case "tool_fallback_triggered": {
       const toolName = readToolName(event);
       const isFailure = event.event_type === "tool_failed";
       const evidenceCount = isFailure

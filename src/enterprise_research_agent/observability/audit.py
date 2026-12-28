@@ -17,6 +17,7 @@ AuditEventType = Literal[
     "router_planned",
     "tool_executed",
     "tool_failed",
+    "tool_fallback_triggered",
     "evidence_fused",
     "report_synthesized",
     "report_repaired",
