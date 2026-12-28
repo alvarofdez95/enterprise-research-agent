@@ -171,7 +171,17 @@ class ResearchReport(BaseModel):
                 if evidence_map and evidence_id in evidence_map:
                     ev = evidence_map[evidence_id]
                     ref = ev.url or ev.origin_id
-                    lines.append(f"- **[{evidence_id}]** {ev.title} ({ev.source_type}, {ref})")
+                    loc_parts: list[str] = []
+                    section = ev.metadata.get("section")
+                    if isinstance(section, str) and section.strip():
+                        loc_parts.append(f"section: {section.strip()}")
+                    page = ev.metadata.get("page")
+                    if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+                        loc_parts.append(f"p. {page}")
+                    loc_suffix = f", {', '.join(loc_parts)}" if loc_parts else ""
+                    lines.append(
+                        f"- **[{evidence_id}]** {ev.title} ({ev.source_type}, {ref}{loc_suffix})"
+                    )
                 else:
                     lines.append(f"- **[{evidence_id}]**")
             lines.append("")

@@ -77,6 +77,9 @@ class VectorStore(Protocol):
         ...
 
 
+DEFAULT_RRF_K = 60
+
+
 def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     if len(vec_a) != len(vec_b) or not vec_a:
         return 0.0
@@ -88,6 +91,63 @@ def _cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+def _chunk_searchable_text(chunk: DocumentChunk) -> str:
+    if chunk.section:
+        return f"{chunk.title} {chunk.section} {chunk.content}"
+    return f"{chunk.title} {chunk.content}"
+
+
+def reciprocal_rank_fusion(
+    chunks: Sequence[DocumentChunk],
+    *,
+    vector_scores: dict[str, float],
+    lexical_scores: dict[str, float],
+    rrf_k: int = DEFAULT_RRF_K,
+) -> list[ScoredChunk]:
+    """Fuse dense vector and lexical rankings via Reciprocal Rank Fusion: sum(1 / (k + rank))."""
+    if rrf_k < 1:
+        raise ValueError("rrf_k must be at least 1.")
+    if not chunks:
+        return []
+
+    vector_ranked = sorted(
+        (c.chunk_id for c in chunks if vector_scores.get(c.chunk_id, 0.0) > 0.0),
+        key=lambda cid: (-vector_scores.get(cid, 0.0), cid),
+    )
+    lexical_ranked = sorted(
+        (c.chunk_id for c in chunks if lexical_scores.get(c.chunk_id, 0.0) > 0.0),
+        key=lambda cid: (-lexical_scores.get(cid, 0.0), cid),
+    )
+
+    vector_ranks = {cid: rank for rank, cid in enumerate(vector_ranked, start=1)}
+    lexical_ranks = {cid: rank for rank, cid in enumerate(lexical_ranked, start=1)}
+
+    fused: list[ScoredChunk] = []
+    for chunk in chunks:
+        cid = chunk.chunk_id
+        v_score = max(0.0, vector_scores.get(cid, 0.0))
+        l_score = max(0.0, lexical_scores.get(cid, 0.0))
+        rrf_score = 0.0
+        if cid in vector_ranks:
+            rrf_score += 1.0 / (rrf_k + vector_ranks[cid])
+        if cid in lexical_ranks:
+            rrf_score += 1.0 / (rrf_k + lexical_ranks[cid])
+
+        fused.append(
+            ScoredChunk(
+                chunk=chunk,
+                score=round(rrf_score, 6),
+                vector_score=round(v_score, 6),
+                lexical_score=round(l_score, 6),
+            )
+        )
+
+    fused.sort(
+        key=lambda item: (-item.score, -item.vector_score, -item.lexical_score, item.chunk.chunk_id)
+    )
+    return fused
+
+
 def _is_tenant_visible(chunk: DocumentChunk, tenant_id: str | None) -> bool:
     """Enforce multi-tenant isolation: shared docs (None) + exact tenant match only."""
     if chunk.tenant_id is None:
@@ -96,13 +156,12 @@ def _is_tenant_visible(chunk: DocumentChunk, tenant_id: str | None) -> bool:
 
 
 class InMemoryHybridStore:
-    """In-memory hybrid store (dense cosine + IDF lexical match) with verifiable erasure."""
+    """In-memory hybrid store combining dense cosine + IDF lexical rankings via RRF."""
 
-    def __init__(self, *, vector_weight: float = 0.55) -> None:
-        if not 0.0 <= vector_weight <= 1.0:
-            raise ValueError("vector_weight must be between 0.0 and 1.0.")
-        self._vector_weight = vector_weight
-        self._lexical_weight = 1.0 - vector_weight
+    def __init__(self, *, rrf_k: int = DEFAULT_RRF_K) -> None:
+        if rrf_k < 1:
+            raise ValueError("rrf_k must be at least 1.")
+        self._rrf_k = rrf_k
         self._chunks: dict[str, DocumentChunk] = {}
         self._vectors: dict[str, list[float]] = {}
         self._inverted_index: dict[str, set[str]] = {}
@@ -163,30 +222,27 @@ class InMemoryHybridStore:
             idf[tok] = math.log((total_docs + 1) / (matching + 1)) + 1.0
         max_idf_sum = sum(idf.values()) or 1.0
 
-        scored: list[ScoredChunk] = []
+        vector_scores: dict[str, float] = {}
+        lexical_scores: dict[str, float] = {}
         for chunk in visible_chunks:
             vec = self._vectors[chunk.chunk_id]
             raw_cos = _cosine_similarity(query_vector, vec)
-            vec_score = max(0.0, raw_cos)
+            vector_scores[chunk.chunk_id] = max(0.0, raw_cos)
 
-            chunk_tokens = set(tokenize(f"{chunk.title} {chunk.content}"))
-            lex_score = (
+            chunk_tokens = set(tokenize(_chunk_searchable_text(chunk)))
+            lexical_scores[chunk.chunk_id] = (
                 sum(idf[tok] for tok in query_tokens if tok in chunk_tokens) / max_idf_sum
                 if query_tokens
                 else 0.0
             )
-            combined = self._vector_weight * vec_score + self._lexical_weight * lex_score
-            scored.append(
-                ScoredChunk(
-                    chunk=chunk,
-                    score=round(combined, 6),
-                    vector_score=round(vec_score, 6),
-                    lexical_score=round(lex_score, 6),
-                )
-            )
 
-        scored.sort(key=lambda item: (-item.score, item.chunk.chunk_id))
-        return scored[:top_k]
+        fused = reciprocal_rank_fusion(
+            visible_chunks,
+            vector_scores=vector_scores,
+            lexical_scores=lexical_scores,
+            rrf_k=self._rrf_k,
+        )
+        return fused[:top_k]
 
     async def erase_by_data_subject(
         self,
@@ -299,7 +355,7 @@ class InMemoryHybridStore:
     def _rebuild_inverted_index(self) -> None:
         rebuilt: dict[str, set[str]] = {}
         for chunk_id, chunk in self._chunks.items():
-            for token in set(tokenize(f"{chunk.title} {chunk.content}")):
+            for token in set(tokenize(_chunk_searchable_text(chunk))):
                 rebuilt.setdefault(token, set()).add(chunk_id)
         self._inverted_index = rebuilt
 
@@ -339,10 +395,14 @@ class PgVectorStore:
         *,
         database_url: str | None = None,
         dimensions: int = 256,
+        rrf_k: int = DEFAULT_RRF_K,
         connection: Any | None = None,
     ) -> None:
+        if rrf_k < 1:
+            raise ValueError("rrf_k must be at least 1.")
         self._database_url = database_url
         self._dimensions = dimensions
+        self._rrf_k = rrf_k
         self._injected_connection = connection
 
     def _connect(self) -> Any:
@@ -448,8 +508,8 @@ class PgVectorStore:
         top_k: int = 5,
         tenant_id: str | None = None,
     ) -> list[ScoredChunk]:
-        del query_text
         vec_lit = _vector_literal(query_vector)
+        candidate_limit = max(top_k * 4, 20)
         if tenant_id is None:
             sql = """
             SELECT chunk_id, doc_id, title, content, chunk_index,
@@ -460,7 +520,7 @@ class PgVectorStore:
             ORDER BY embedding <=> %s::vector
             LIMIT %s
             """
-            params: tuple[Any, ...] = (vec_lit, vec_lit, top_k)
+            params: tuple[Any, ...] = (vec_lit, vec_lit, candidate_limit)
         else:
             sql = """
             SELECT chunk_id, doc_id, title, content, chunk_index,
@@ -471,31 +531,62 @@ class PgVectorStore:
             ORDER BY embedding <=> %s::vector
             LIMIT %s
             """
-            params = (vec_lit, tenant_id, vec_lit, top_k)
+            params = (vec_lit, tenant_id, vec_lit, candidate_limit)
 
         with self._connection_scope() as conn, conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
 
-        results: list[ScoredChunk] = []
+        chunks: list[DocumentChunk] = []
+        vector_scores: dict[str, float] = {}
         for row in rows:
             raw_meta = row[8] if isinstance(row[8], dict) else {}
+            raw_section = raw_meta.get("section")
+            raw_page = raw_meta.get("page")
+            parsed_page = raw_page if isinstance(raw_page, int) and raw_page >= 1 else None
             chunk = DocumentChunk(
                 chunk_id=str(row[0]),
                 doc_id=str(row[1]),
                 title=str(row[2]),
                 content=str(row[3]),
                 chunk_index=int(row[4]),
+                section=str(raw_section) if isinstance(raw_section, str) and raw_section else None,
+                page=parsed_page,
                 tenant_id=row[5],
                 data_subject_id=row[6],
                 trust_level=cast(SourceTrustLevel, str(row[7])),
                 metadata=raw_meta,
             )
-            sim = max(0.0, float(row[9]))
-            results.append(
-                ScoredChunk(chunk=chunk, score=round(sim, 6), vector_score=round(sim, 6))
+            chunks.append(chunk)
+            vector_scores[chunk.chunk_id] = max(0.0, float(row[9]))
+
+        if not chunks:
+            return []
+
+        query_tokens = list(dict.fromkeys(tokenize(query_text)))
+        token_sets = {c.chunk_id: set(tokenize(_chunk_searchable_text(c))) for c in chunks}
+        total_docs = max(1, len(chunks))
+        idf: dict[str, float] = {}
+        for tok in query_tokens:
+            matching = sum(1 for tok_set in token_sets.values() if tok in tok_set)
+            idf[tok] = math.log((total_docs + 1) / (matching + 1)) + 1.0
+        max_idf_sum = sum(idf.values()) or 1.0
+
+        lexical_scores = {
+            c.chunk_id: (
+                sum(idf[tok] for tok in query_tokens if tok in token_sets[c.chunk_id]) / max_idf_sum
+                if query_tokens
+                else 0.0
             )
-        return results
+            for c in chunks
+        }
+        fused = reciprocal_rank_fusion(
+            chunks,
+            vector_scores=vector_scores,
+            lexical_scores=lexical_scores,
+            rrf_k=self._rrf_k,
+        )
+        return fused[:top_k]
 
     async def erase_by_data_subject(
         self,

@@ -44,22 +44,34 @@ class RAGResearchTool:
             top_k=self._top_k,
             tenant_id=tenant_id,
         )
-        return [
-            Evidence(
-                evidence_id=f"E{idx}",
-                source_type="rag",
-                title=scored.chunk.title,
-                content=scored.chunk.content,
-                origin_id=f"doc:{scored.chunk.chunk_id}",
-                trust_level=scored.chunk.trust_level,
-                tenant_id=scored.chunk.tenant_id,
-                data_subject_id=scored.chunk.data_subject_id,
-                metadata={
-                    **scored.chunk.metadata,
-                    "score": scored.score,
-                    "vector_score": scored.vector_score,
-                    "lexical_score": scored.lexical_score,
-                },
+        evidence_items: list[Evidence] = []
+        for idx, scored in enumerate(scored_chunks, start=1):
+            meta: dict[str, str | int | float | bool | None] = {
+                **scored.chunk.metadata,
+                "chunk_index": scored.chunk.chunk_index,
+                "fusion_method": "rrf",
+                "score": scored.score,
+                "vector_score": scored.vector_score,
+                "lexical_score": scored.lexical_score,
+            }
+            if scored.chunk.section is not None:
+                meta["section"] = scored.chunk.section
+            if scored.chunk.page is not None:
+                meta["page"] = scored.chunk.page
+            if scored.rerank_score is not None:
+                meta["rerank_score"] = scored.rerank_score
+
+            evidence_items.append(
+                Evidence(
+                    evidence_id=f"E{idx}",
+                    source_type="rag",
+                    title=scored.chunk.title,
+                    content=scored.chunk.content,
+                    origin_id=f"doc:{scored.chunk.chunk_id}",
+                    trust_level=scored.chunk.trust_level,
+                    tenant_id=scored.chunk.tenant_id,
+                    data_subject_id=scored.chunk.data_subject_id,
+                    metadata=meta,
+                )
             )
-            for idx, scored in enumerate(scored_chunks, start=1)
-        ]
+        return evidence_items

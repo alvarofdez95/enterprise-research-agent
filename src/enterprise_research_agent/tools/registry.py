@@ -6,7 +6,8 @@ from pathlib import Path
 from enterprise_research_agent.config import Settings, get_settings
 from enterprise_research_agent.llm.factory import create_llm_client
 from enterprise_research_agent.llm.protocol import LLMClient
-from enterprise_research_agent.rag.embeddings import HashEmbeddings
+from enterprise_research_agent.rag.embeddings import create_embedding_provider
+from enterprise_research_agent.rag.reranker import ChunkReranker, TokenOverlapReranker
 from enterprise_research_agent.rag.retriever import RAGRetriever
 from enterprise_research_agent.rag.store import InMemoryHybridStore, PgVectorStore, VectorStore
 from enterprise_research_agent.schemas.research import ToolName
@@ -58,23 +59,25 @@ def create_web_search_tool(settings: Settings) -> WebSearchTool:
 
 
 def create_rag_retriever(settings: Settings) -> RAGRetriever:
-    """Build the configured RAGRetriever (in-memory hybrid or PostgreSQL pgvector)."""
-    embeddings = HashEmbeddings()
+    """Build the configured RAGRetriever (embeddings provider, RRF store, optional reranker)."""
+    embeddings = create_embedding_provider(settings)
     store: VectorStore
 
     if settings.retriever_backend == "memory":
-        store = InMemoryHybridStore()
+        store = InMemoryHybridStore(rrf_k=settings.rag_rrf_k)
     elif settings.retriever_backend == "pgvector":
         if settings.database_url is None:
             raise ValueError("DATABASE_URL is required for pgvector backend.")
         store = PgVectorStore(
             database_url=settings.database_url.get_secret_value(),
             dimensions=embeddings.dimensions,
+            rrf_k=settings.rag_rrf_k,
         )
     else:
         raise ValueError(f"Unsupported retriever_backend: {settings.retriever_backend!r}")
 
-    return RAGRetriever(embeddings=embeddings, store=store)
+    reranker: ChunkReranker | None = TokenOverlapReranker() if settings.rag_rerank_enabled else None
+    return RAGRetriever(embeddings=embeddings, store=store, reranker=reranker)
 
 
 def create_rag_tool(

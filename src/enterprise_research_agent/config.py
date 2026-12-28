@@ -12,6 +12,7 @@ from enterprise_research_agent.security.budget_guard import MIN_SEQUENTIAL_STEPS
 LLMProvider = Literal["mock", "anthropic", "openai", "ollama"]
 WebSearchProvider = Literal["stub", "brave", "tavily"]
 RetrieverBackend = Literal["memory", "pgvector"]
+EmbeddingsProvider = Literal["hash", "openai", "local"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 
@@ -31,6 +32,11 @@ class Settings(BaseSettings):
 
     web_search_provider: WebSearchProvider = "stub"
     retriever_backend: RetrieverBackend = "memory"
+    embeddings_provider: EmbeddingsProvider = "hash"
+    embeddings_model: str | None = None
+    embeddings_dimensions: int | None = Field(default=None, ge=16, le=4096)
+    rag_rrf_k: int = Field(default=60, ge=1, le=1000)
+    rag_rerank_enabled: bool = False
 
     # Credentials (wrapped in SecretStr so values are masked in logs and reprs)
     anthropic_api_key: SecretStr | None = None
@@ -74,6 +80,8 @@ class Settings(BaseSettings):
 
     @field_validator(
         "llm_base_url",
+        "embeddings_model",
+        "embeddings_dimensions",
         "mcp_server_url",
         "anthropic_api_key",
         "openai_api_key",
@@ -146,6 +154,8 @@ class Settings(BaseSettings):
             raise ValueError("TAVILY_API_KEY is required when WEB_SEARCH_PROVIDER='tavily'.")
         if self.retriever_backend == "pgvector" and self.database_url is None:
             raise ValueError("DATABASE_URL is required when RETRIEVER_BACKEND='pgvector'.")
+        if self.embeddings_provider == "openai" and self.openai_api_key is None:
+            raise ValueError("OPENAI_API_KEY is required when EMBEDDINGS_PROVIDER='openai'.")
         if self.cors_allow_credentials and "*" in self.cors_allowed_origins:
             raise ValueError(
                 "Wildcard '*' in CORS_ALLOWED_ORIGINS cannot be combined with "
@@ -167,6 +177,11 @@ class Settings(BaseSettings):
             "llm_model": self.llm_model,
             "web_search_provider": self.web_search_provider,
             "retriever_backend": self.retriever_backend,
+            "embeddings_provider": self.embeddings_provider,
+            "embeddings_model": self.embeddings_model,
+            "embeddings_dimensions": self.embeddings_dimensions,
+            "rag_rrf_k": self.rag_rrf_k,
+            "rag_rerank_enabled": self.rag_rerank_enabled,
             "log_level": self.log_level,
             "max_agent_steps": self.max_agent_steps,
             "max_tools_per_query": self.max_tools_per_query,

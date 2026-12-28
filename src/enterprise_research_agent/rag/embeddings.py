@@ -1,17 +1,27 @@
-"""Embedding providers for deterministic offline retrieval and optional OpenAI embeddings."""
+"""Embedding providers for deterministic offline retrieval, OpenAI, and optional local models."""
 
+import asyncio
 import hashlib
 import math
 import re
 from collections.abc import Sequence
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from enterprise_research_agent.llm.errors import (
     LLMConfigurationError,
     LLMProviderDependencyError,
 )
 
+if TYPE_CHECKING:
+    from enterprise_research_agent.config import Settings
+
 _TOKEN_RE = re.compile(r"[a-z0-9áéíóúüñ]+")
+
+DEFAULT_HASH_DIMENSIONS = 256
+DEFAULT_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
+DEFAULT_OPENAI_DIMENSIONS = 1536
+DEFAULT_LOCAL_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+DEFAULT_LOCAL_DIMENSIONS = 384
 
 
 def tokenize(text: str) -> list[str]:
@@ -33,7 +43,7 @@ class EmbeddingProvider(Protocol):
 class HashEmbeddings:
     """Deterministic zero-dependency embeddings combining token and trigram feature hashing."""
 
-    def __init__(self, *, dimensions: int = 256) -> None:
+    def __init__(self, *, dimensions: int = DEFAULT_HASH_DIMENSIONS) -> None:
         if dimensions < 16:
             raise ValueError("dimensions must be at least 16.")
         self.dimensions = dimensions
@@ -74,8 +84,8 @@ class OpenAIEmbeddings:
         self,
         *,
         api_key: str | None = None,
-        model: str = "text-embedding-3-small",
-        dimensions: int = 1536,
+        model: str = DEFAULT_OPENAI_EMBEDDING_MODEL,
+        dimensions: int = DEFAULT_OPENAI_DIMENSIONS,
         base_url: str | None = None,
         client: Any | None = None,
     ) -> None:
@@ -101,4 +111,74 @@ class OpenAIEmbeddings:
         if not texts:
             return []
         response = await self._client.embeddings.create(model=self.model, input=list(texts))
-        return [list(item.embedding) for item in response.data]
+        return [[float(v) for v in item.embedding] for item in response.data]
+
+
+class LocalEmbeddings:
+    """Optional local embedding provider backed by sentence-transformers (off-event-loop)."""
+
+    def __init__(
+        self,
+        *,
+        model_name: str = DEFAULT_LOCAL_EMBEDDING_MODEL,
+        dimensions: int | None = None,
+        model_instance: Any | None = None,
+    ) -> None:
+        self.model_name = model_name
+        if model_instance is not None:
+            self._model: Any = model_instance
+        else:
+            try:
+                from sentence_transformers import SentenceTransformer
+            except ImportError as exc:
+                raise LLMProviderDependencyError(
+                    "The 'sentence-transformers' package is not installed. "
+                    "Install it with: uv pip install sentence-transformers"
+                ) from exc
+            self._model = SentenceTransformer(model_name)
+
+        inferred_dim: int | None = None
+        dim_getter = getattr(self._model, "get_sentence_embedding_dimension", None)
+        if callable(dim_getter):
+            raw_dim = dim_getter()
+            if isinstance(raw_dim, int) and raw_dim >= 16:
+                inferred_dim = raw_dim
+
+        self.dimensions = dimensions or inferred_dim or DEFAULT_LOCAL_DIMENSIONS
+
+    def _encode_sync(self, texts: list[str]) -> list[list[float]]:
+        encoded = self._model.encode(texts, normalize_embeddings=True)
+        vectors: list[list[float]] = []
+        for row in encoded:
+            raw_row = row.tolist() if hasattr(row, "tolist") else row
+            vectors.append([float(v) for v in raw_row])
+        return vectors
+
+    async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        return await asyncio.to_thread(self._encode_sync, list(texts))
+
+
+def create_embedding_provider(settings: "Settings") -> EmbeddingProvider:
+    """Instantiate the configured EmbeddingProvider from Settings (hash, openai, or local)."""
+    provider = settings.embeddings_provider
+    if provider == "hash":
+        return HashEmbeddings(dimensions=settings.embeddings_dimensions or DEFAULT_HASH_DIMENSIONS)
+    if provider == "openai":
+        if settings.openai_api_key is None:
+            raise LLMConfigurationError(
+                "OPENAI_API_KEY is required when EMBEDDINGS_PROVIDER='openai'."
+            )
+        return OpenAIEmbeddings(
+            api_key=settings.openai_api_key.get_secret_value(),
+            model=settings.embeddings_model or DEFAULT_OPENAI_EMBEDDING_MODEL,
+            dimensions=settings.embeddings_dimensions or DEFAULT_OPENAI_DIMENSIONS,
+            base_url=settings.llm_base_url,
+        )
+    if provider == "local":
+        return LocalEmbeddings(
+            model_name=settings.embeddings_model or DEFAULT_LOCAL_EMBEDDING_MODEL,
+            dimensions=settings.embeddings_dimensions,
+        )
+    raise ValueError(f"Unsupported embeddings_provider: {provider!r}")

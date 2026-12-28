@@ -31,13 +31,15 @@ class Document(BaseModel):
 
 
 class DocumentChunk(BaseModel):
-    """Indexed text chunk inheriting full tenant, privacy, and trust metadata."""
+    """Indexed text chunk inheriting full tenant, privacy, trust, and provenance metadata."""
 
     chunk_id: str = Field(min_length=1)
     doc_id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     content: str = Field(min_length=1)
     chunk_index: int = Field(ge=0)
+    section: str | None = None
+    page: int | None = Field(default=None, ge=1)
     tenant_id: str | None = None
     data_subject_id: str | None = None
     trust_level: SourceTrustLevel = "internal_unverified"
@@ -45,12 +47,13 @@ class DocumentChunk(BaseModel):
 
 
 class ScoredChunk(BaseModel):
-    """Retrieved chunk paired with hybrid, vector, and lexical relevance scores."""
+    """Retrieved chunk paired with RRF, vector, lexical, and optional rerank scores."""
 
     chunk: DocumentChunk
     score: float
     vector_score: float = 0.0
     lexical_score: float = 0.0
+    rerank_score: float | None = None
 
 
 class ErasureRecord(BaseModel):
