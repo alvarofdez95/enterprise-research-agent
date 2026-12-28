@@ -332,6 +332,14 @@ describe("ResearchPage live streaming UI", () => {
     await user.click(screen.getByTestId("citation-link-E1"));
     expect(await screen.findByTestId("evidence-drawer")).toHaveTextContent("Q4 Revenue Summary");
 
+    // Plan and Audit tabs are available immediately for the completed run.
+    await user.click(screen.getByRole("tab", { name: /^Plan/i }));
+    expect(screen.getByTestId("plan-panel")).toHaveTextContent(
+      "Needs SQL revenue rows and internal RAG policy documentation.",
+    );
+    await user.click(screen.getByRole("tab", { name: /^Audit/i }));
+    expect(screen.getByTestId("audit-panel")).toBeInTheDocument();
+
     for (const phaseId of ["plan", "tools", "fusion", "synthesis", "validation"]) {
       expect(screen.getByTestId(`phase-${phaseId}`)).toHaveAttribute("data-status", "completed");
     }

@@ -4,8 +4,9 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { ApiClientError, type ToolName } from "../api/client";
 import { StreamAbortedError } from "../api/stream";
 import { useAuth } from "../auth/useAuth";
-import { ReportViewer } from "../components/ReportViewer";
+import { GraphTopologyPanel } from "../components/GraphTopologyPanel";
 import { ResearchQueryForm } from "../components/ResearchQueryForm";
+import { ResearchResultsTabs } from "../components/ResearchResultsTabs";
 import { ResearchStepper } from "../components/ResearchStepper";
 import {
   ALL_RESEARCH_SOURCES,
@@ -25,6 +26,7 @@ export function ResearchPage() {
   const [depth, setDepth] = useState<ResearchDepth>("standard");
   const [enabledSources, setEnabledSources] = useState<ToolName[]>([...ALL_RESEARCH_SOURCES]);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [showGraphPreview, setShowGraphPreview] = useState(false);
 
   const [streamState, dispatch] = useReducer(
     researchStreamReducer,
@@ -164,7 +166,19 @@ export function ResearchPage() {
             progress and verifiable citations.
           </p>
         </div>
+        {streamState.status !== "completed" && (
+          <button
+            type="button"
+            onClick={() => setShowGraphPreview((prev) => !prev)}
+            aria-expanded={showGraphPreview}
+            className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          >
+            {showGraphPreview ? "Hide agent graph" : "Inspect agent graph"}
+          </button>
+        )}
       </div>
+
+      {showGraphPreview && streamState.status !== "completed" && <GraphTopologyPanel />}
 
       <ResearchQueryForm
         query={query}
@@ -254,7 +268,7 @@ export function ResearchPage() {
       )}
 
       {streamState.status === "completed" && streamState.result && (
-        <ReportViewer result={streamState.result} />
+        <ResearchResultsTabs result={streamState.result} />
       )}
     </div>
   );
