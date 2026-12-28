@@ -87,6 +87,7 @@ def test_secrets_are_masked_in_repr_and_public_summary(
         "openai_api_key": False,
         "brave_search_api_key": False,
         "tavily_api_key": False,
+        "confluence_api_token": False,
         "database_url": True,
         "langsmith_api_key": False,
         "api_auth_keys": False,

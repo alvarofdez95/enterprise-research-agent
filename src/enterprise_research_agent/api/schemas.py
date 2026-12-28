@@ -28,8 +28,23 @@ class ResearchRequest(BaseModel):
             "Non-admin tokens derive tenant_id strictly from Bearer credentials."
         ),
     )
+    conversation_id: str | None = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "Optional tenant-scoped conversation identifier enabling multi-turn follow-up memory."
+        ),
+    )
     include_markdown: bool = True
     include_audit_trail: bool = True
+
+    @field_validator("conversation_id")
+    @classmethod
+    def _normalize_conversation_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
     @field_validator("query")
     @classmethod
@@ -45,6 +60,7 @@ class ResearchResponse(BaseModel):
 
     run_id: str
     trace_id: str | None = None
+    conversation_id: str | None = None
     query: str
     plan: ResearchPlan
     evidence: list[Evidence]

@@ -159,19 +159,34 @@ export function buildGraphLayout(graph: GraphStructureResponse): GraphLayoutResu
     "__start__",
     "router",
     "execute_tool",
+    "fallback_tool",
     "fuse_evidence",
     "synthesize",
     "validate_citations",
     "repair_report",
     "__end__",
   ];
-  const isDefaultResearchGraph =
-    canonicalOrder.every((id) => nodeSet.has(id)) && nodeSet.size === canonicalOrder.length;
-  if (isDefaultResearchGraph) {
+  const coreNodes = [
+    "__start__",
+    "router",
+    "execute_tool",
+    "fuse_evidence",
+    "synthesize",
+    "validate_citations",
+    "repair_report",
+    "__end__",
+  ];
+  const isKnownResearchGraph =
+    coreNodes.every((id) => nodeSet.has(id)) &&
+    Array.from(nodeSet).every((id) => canonicalOrder.includes(id));
+  if (isKnownResearchGraph) {
     layerMap.set("__start__", 0);
     layerMap.set("router", 1);
     layerMap.set("execute_tool", 2);
     layerMap.set("fuse_evidence", 3);
+    if (nodeSet.has("fallback_tool")) {
+      layerMap.set("fallback_tool", 3);
+    }
     layerMap.set("synthesize", 4);
     layerMap.set("validate_citations", 5);
     layerMap.set("repair_report", 5);

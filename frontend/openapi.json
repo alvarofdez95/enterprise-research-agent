@@ -1002,6 +1002,7 @@
               "router_planned",
               "tool_executed",
               "tool_failed",
+              "tool_fallback_triggered",
               "evidence_fused",
               "report_synthesized",
               "report_repaired",
@@ -1453,12 +1454,7 @@
           },
           "source_type": {
             "type": "string",
-            "enum": [
-              "web_search",
-              "sql_query",
-              "rag",
-              "mcp"
-            ],
+            "pattern": "^[a-z][a-z0-9_-]{1,63}$",
             "title": "Source Type"
           },
           "title": {
@@ -1825,28 +1821,17 @@
           "tools": {
             "items": {
               "type": "string",
-              "enum": [
-                "web_search",
-                "sql_query",
-                "rag",
-                "mcp"
-              ]
+              "pattern": "^[a-z][a-z0-9_-]{1,63}$"
             },
             "type": "array",
             "minItems": 1,
             "title": "Tools"
           },
           "sub_queries": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "propertyNames": {
-              "enum": [
-                "web_search",
-                "sql_query",
-                "rag",
-                "mcp"
-              ]
+            "patternProperties": {
+              "^[a-z][a-z0-9_-]{1,63}$": {
+                "type": "string"
+              }
             },
             "type": "object",
             "title": "Sub Queries"
@@ -1947,6 +1932,19 @@
             "title": "Tenant Id",
             "description": "Optional tenant override allowed only for admin tokens. Non-admin tokens derive tenant_id strictly from Bearer credentials."
           },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id",
+            "description": "Optional tenant-scoped conversation identifier enabling multi-turn follow-up memory."
+          },
           "include_markdown": {
             "type": "boolean",
             "title": "Include Markdown",
@@ -1981,6 +1979,17 @@
               }
             ],
             "title": "Trace Id"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
           },
           "query": {
             "type": "string",
@@ -2133,6 +2142,17 @@
               }
             ],
             "title": "Trace Id"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
           },
           "query": {
             "type": "string",

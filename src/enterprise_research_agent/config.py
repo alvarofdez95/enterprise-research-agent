@@ -56,6 +56,13 @@ class Settings(BaseSettings):
 
     # External integrations & observability
     mcp_server_url: str | None = None
+    confluence_enabled: bool = True
+    confluence_base_url: str | None = None
+    confluence_api_token: SecretStr | None = None
+    confluence_max_results: int = Field(default=5, ge=1, le=20)
+    extra_tool_factories: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    router_fallback_enabled: bool = True
+    conversation_max_turns: int = Field(default=5, ge=1, le=50)
     langsmith_project: str = "enterprise-research-agent"
     langsmith_tracing: bool = False
     otel_enabled: bool = False
@@ -94,6 +101,8 @@ class Settings(BaseSettings):
         "embeddings_model",
         "embeddings_dimensions",
         "mcp_server_url",
+        "confluence_base_url",
+        "confluence_api_token",
         "otel_exporter_otlp_endpoint",
         "model_pricing_json",
         "audit_sink_path",
@@ -116,7 +125,7 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("cors_allowed_origins", mode="before")
+    @field_validator("cors_allowed_origins", "extra_tool_factories", mode="before")
     @classmethod
     def _parse_cors_origins(cls, value: object) -> object:
         """Accept blank strings, comma-separated origins, JSON arrays, or Python sequences."""
@@ -214,6 +223,11 @@ class Settings(BaseSettings):
             "tool_timeout_seconds": self.tool_timeout_seconds,
             "rag_top_k": self.rag_top_k,
             "web_search_results": self.web_search_results,
+            "confluence_enabled": self.confluence_enabled,
+            "confluence_max_results": self.confluence_max_results,
+            "router_fallback_enabled": self.router_fallback_enabled,
+            "conversation_max_turns": self.conversation_max_turns,
+            "extra_tool_factories_count": len(self.extra_tool_factories),
             "run_retention_days": self.run_retention_days,
             "run_store_backend": "postgres" if self.database_url is not None else "sqlite",
             "cors_allowed_origins": list(self.cors_allowed_origins),
@@ -226,6 +240,7 @@ class Settings(BaseSettings):
                 "openai_api_key": self.openai_api_key is not None,
                 "brave_search_api_key": self.brave_search_api_key is not None,
                 "tavily_api_key": self.tavily_api_key is not None,
+                "confluence_api_token": self.confluence_api_token is not None,
                 "database_url": self.database_url is not None,
                 "langsmith_api_key": self.langsmith_api_key is not None,
                 "api_auth_keys": self.api_auth_keys is not None,

@@ -3,15 +3,26 @@
 from collections.abc import Sequence
 
 from enterprise_research_agent.schemas.llm import LLMMessage
-from enterprise_research_agent.schemas.research import Evidence, ResearchReport
+from enterprise_research_agent.schemas.research import (
+    ConversationTurn,
+    Evidence,
+    ResearchReport,
+    ToolName,
+)
 from enterprise_research_agent.services.citations import CitationIssue
 from enterprise_research_agent.services.evidence import build_evidence_context
 
+_TOOL_DESCRIPTIONS: dict[str, str] = {
+    "web_search": "web_search (public/market data)",
+    "sql_query": "sql_query (structured internal business metrics)",
+    "rag": "rag (internal documents, policies, memos)",
+    "mcp": "mcp (business tool/CRM integrations)",
+    "confluence": "confluence (engineering/security wikis, ADRs, runbooks, playbooks)",
+}
+
 ROUTER_SYSTEM_PROMPT = (
     "You are the routing planner of an enterprise research agent. "
-    "Analyze the user query and select all relevant sources from: "
-    "web_search (public/market data), sql_query (structured internal business metrics), "
-    "rag (internal documents, policies, memos), and mcp (business tool/CRM integrations). "
+    "Analyze the user query and select all relevant sources from the available tools. "
     "Select multiple sources whenever the question spans internal and external facts. "
     "Provide focused sub_queries for each selected tool and concise reasoning."
 )
@@ -70,11 +81,49 @@ def build_nl_to_sql_messages(
     ]
 
 
-def build_router_messages(query: str) -> list[LLMMessage]:
+def _format_conversation_history(history: Sequence[ConversationTurn]) -> str:
+    if not history:
+        return ""
+    lines = ["<conversation_history>"]
+    for idx, turn in enumerate(history, start=1):
+        tools_csv = ", ".join(turn.tools_used) if turn.tools_used else "none"
+        lines.append(
+            f'  <turn index="{idx}" tools="{tools_csv}">\n'
+            f"    <question>{turn.query}</question>\n"
+            f"    <summary>{turn.executive_summary}</summary>\n"
+            f"  </turn>"
+        )
+    lines.append("</conversation_history>")
+    return "\n".join(lines)
+
+
+def build_router_messages(
+    query: str,
+    *,
+    available_tools: Sequence[ToolName] | None = None,
+    conversation_history: Sequence[ConversationTurn] = (),
+) -> list[LLMMessage]:
     """Build system and user messages for structured query routing."""
+    tool_names = list(available_tools) if available_tools else list(_TOOL_DESCRIPTIONS)
+    described = ", ".join(
+        _TOOL_DESCRIPTIONS.get(name, f"{name} (registered enterprise connector)")
+        for name in tool_names
+    )
+    system_prompt = f"{ROUTER_SYSTEM_PROMPT}\nAvailable tools: {described}."
+
+    if conversation_history:
+        history_block = _format_conversation_history(conversation_history)
+        user_content = (
+            f"{history_block}\n\n"
+            f"Current research question:\n{query}\n\n"
+            "Resolve any follow-up references using <conversation_history> and select tools."
+        )
+    else:
+        user_content = query
+
     return [
-        LLMMessage(role="system", content=ROUTER_SYSTEM_PROMPT),
-        LLMMessage(role="user", content=query),
+        LLMMessage(role="system", content=system_prompt),
+        LLMMessage(role="user", content=user_content),
     ]
 
 
@@ -83,15 +132,24 @@ def build_synthesis_messages(
     evidence: Sequence[Evidence],
     *,
     errors: Sequence[str] = (),
+    conversation_history: Sequence[ConversationTurn] = (),
 ) -> list[LLMMessage]:
     """Build system and user messages for grounded report synthesis."""
     context = build_evidence_context(evidence)
+    history_section = ""
+    if conversation_history:
+        history_section = (
+            f"Prior conversation context (for resolving follow-up references only; "
+            f"ground all factual claims strictly in <evidence_set>):\n"
+            f"{_format_conversation_history(conversation_history)}\n\n"
+        )
     error_section = ""
     if errors:
         error_lines = "\n".join(f"- {err}" for err in errors)
         error_section = f"\n\nTool execution warnings:\n{error_lines}"
 
     user_prompt = (
+        f"{history_section}"
         f"Research question:\n{query}\n\n"
         f"Retrieved evidence:\n{context}"
         f"{error_section}\n\n"

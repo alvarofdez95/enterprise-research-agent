@@ -96,6 +96,11 @@ from enterprise_research_agent.schemas.research import ToolName
 from enterprise_research_agent.security.budget_guard import BudgetExceededError, BudgetGuard
 from enterprise_research_agent.security.mcp_policy import MCPPolicyViolation
 from enterprise_research_agent.security.sql_guard import SQLPolicyViolation
+from enterprise_research_agent.storage.conversations import (
+    ConversationStore,
+    ConversationTurn,
+    InMemoryConversationStore,
+)
 from enterprise_research_agent.storage.runs import (
     ExportFormat,
     RunStore,
@@ -142,6 +147,7 @@ class _AppRuntime:
     graph: CompiledStateGraph[ResearchState, None, Any, Any]
     graph_topology: GraphStructureResponse
     run_store: RunStore
+    conversation_store: ConversationStore
     metrics: MetricsRegistry
     pricing_overrides: dict[str, PricingRates]
     audit_sink: AuditSink | None
@@ -298,6 +304,7 @@ def create_app(
     auth_service: AuthService | None = None,
     rate_limiter: TenantRateLimiter | None = None,
     run_store: RunStore | None = None,
+    conversation_store: ConversationStore | None = None,
     metrics: MetricsRegistry | None = None,
     audit_sink: AuditSink | None = None,
 ) -> FastAPI:
@@ -336,6 +343,11 @@ def create_app(
             active_run_store = (
                 run_store if run_store is not None else create_run_store(active_settings)
             )
+            active_conversation_store: ConversationStore = (
+                conversation_store
+                if conversation_store is not None
+                else InMemoryConversationStore()
+            )
             active_metrics = metrics if metrics is not None else MetricsRegistry()
             active_pricing = parse_model_pricing_json(active_settings.model_pricing_json)
             owns_audit_sink = audit_sink is None
@@ -353,6 +365,7 @@ def create_app(
                 budget_guard=active_guard,
                 tool_timeout_seconds=active_settings.tool_timeout_seconds,
                 synthesis_max_tokens=active_settings.synthesis_max_tokens,
+                enable_fallback=active_settings.router_fallback_enabled,
                 metrics=active_metrics,
                 pricing_overrides=active_pricing,
             )
@@ -366,6 +379,7 @@ def create_app(
                 graph=compiled_graph,
                 graph_topology=_compute_graph_topology(compiled_graph),
                 run_store=active_run_store,
+                conversation_store=active_conversation_store,
                 metrics=active_metrics,
                 pricing_overrides=active_pricing,
                 audit_sink=active_audit_sink,
@@ -382,6 +396,7 @@ def create_app(
             application.state.rate_limiter = active_limiter
             application.state.graph = compiled_graph
             application.state.run_store = active_run_store
+            application.state.conversation_store = active_conversation_store
             application.state.metrics = active_metrics
             application.state.audit_sink = active_audit_sink
             return runtime
@@ -495,6 +510,7 @@ def create_app(
                 "rate_limiter",
                 "graph",
                 "run_store",
+                "conversation_store",
                 "metrics",
                 "audit_sink",
             ):
@@ -766,12 +782,24 @@ def create_app(
             response.headers[header_name] = header_val
         response.headers["X-Trace-ID"] = trace_id
 
+        history = (
+            runtime.conversation_store.get_history(
+                payload.conversation_id,
+                tenant_id=effective_tenant_id,
+                max_turns=runtime.settings.conversation_max_turns,
+            )
+            if payload.conversation_id
+            else []
+        )
+
         result = await run_research(
             payload.query,
             llm=runtime.llm,
             tools=runtime.tools,
             settings=runtime.settings,
             tenant_id=effective_tenant_id,
+            conversation_id=payload.conversation_id,
+            conversation_history=history,
             budget_guard=runtime.budget_guard,
             graph=runtime.graph,
             run_id=run_id,
@@ -780,10 +808,22 @@ def create_app(
             pricing_overrides=runtime.pricing_overrides,
         )
         runtime.run_store.save_run(result, tenant_id=effective_tenant_id)
+        if payload.conversation_id:
+            runtime.conversation_store.append_turn(
+                payload.conversation_id,
+                ConversationTurn(
+                    run_id=result.run_id,
+                    query=result.query,
+                    executive_summary=result.report.executive_summary,
+                    tools_used=list(result.plan.tools),
+                ),
+                tenant_id=effective_tenant_id,
+            )
 
         return ResearchResponse(
             run_id=result.run_id,
             trace_id=result.trace_id,
+            conversation_id=result.conversation_id,
             query=result.query,
             plan=result.plan,
             evidence=result.evidence,
@@ -812,6 +852,30 @@ def create_app(
             runtime, run_id, payload, principal
         )
 
+        history = (
+            runtime.conversation_store.get_history(
+                payload.conversation_id,
+                tenant_id=effective_tenant_id,
+                max_turns=runtime.settings.conversation_max_turns,
+            )
+            if payload.conversation_id
+            else []
+        )
+
+        def _on_stream_complete(res: Any) -> None:
+            runtime.run_store.save_run(res, tenant_id=effective_tenant_id)
+            if payload.conversation_id:
+                runtime.conversation_store.append_turn(
+                    payload.conversation_id,
+                    ConversationTurn(
+                        run_id=res.run_id,
+                        query=res.query,
+                        executive_summary=res.report.executive_summary,
+                        tools_used=list(res.plan.tools),
+                    ),
+                    tenant_id=effective_tenant_id,
+                )
+
         async def _sse_body() -> AsyncIterator[str]:
             async for event in stream_research(
                 payload.query,
@@ -819,6 +883,8 @@ def create_app(
                 tools=runtime.tools,
                 settings=runtime.settings,
                 tenant_id=effective_tenant_id,
+                conversation_id=payload.conversation_id,
+                conversation_history=history,
                 budget_guard=runtime.budget_guard,
                 graph=runtime.graph,
                 run_id=run_id,
@@ -827,9 +893,7 @@ def create_app(
                 pricing_overrides=runtime.pricing_overrides,
                 include_markdown=payload.include_markdown,
                 include_audit_trail=payload.include_audit_trail,
-                on_complete=lambda res: runtime.run_store.save_run(
-                    res, tenant_id=effective_tenant_id
-                ),
+                on_complete=_on_stream_complete,
             ):
                 yield event.to_sse()
 
@@ -922,6 +986,7 @@ def create_app(
         return RunDetailResponse(
             run_id=record.run_id,
             trace_id=res.trace_id or None,
+            conversation_id=res.conversation_id,
             tenant_id=record.tenant_id,
             status=record.status,
             created_at=record.created_at,

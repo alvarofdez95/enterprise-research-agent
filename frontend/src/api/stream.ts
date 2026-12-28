@@ -14,6 +14,7 @@ export type StreamEventType =
   | "router_planned"
   | "tool_executed"
   | "tool_failed"
+  | "tool_fallback_triggered"
   | "evidence_fused"
   | "report_token"
   | "report_ready"

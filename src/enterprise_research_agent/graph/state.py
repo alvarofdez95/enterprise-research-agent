@@ -6,6 +6,7 @@ from typing import Annotated, TypedDict
 from enterprise_research_agent.observability.audit import AuditEvent
 from enterprise_research_agent.schemas.llm import LLMUsage
 from enterprise_research_agent.schemas.research import (
+    ConversationTurn,
     Evidence,
     ResearchPlan,
     ResearchReport,
@@ -31,6 +32,8 @@ class ResearchState(TypedDict):
     trace_id: str
     query: str
     tenant_id: str | None
+    conversation_id: str | None
+    conversation_history: list[ConversationTurn]
     plan: ResearchPlan | None
     raw_evidence: Annotated[list[Evidence], operator.add]
     fused_evidence: list[Evidence]
@@ -40,5 +43,6 @@ class ResearchState(TypedDict):
     errors: Annotated[list[str], operator.add]
     steps_executed: Annotated[int, operator.add]
     tool_calls_executed: Annotated[int, operator.add]
+    fallback_attempted: bool
     repair_attempts: int
     audit_trail: Annotated[list[AuditEvent], operator.add]
