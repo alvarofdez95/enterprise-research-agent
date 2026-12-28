@@ -91,4 +91,39 @@ describe("API client", () => {
       "Bearer era_export_token",
     );
   });
+
+  it("passes pagination, search, and tenant filters to listRuns and calls DELETE /runs/{run_id}", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ items: [], total: 0, limit: 10, offset: 10 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ deleted: true, run_id: "run-del-7" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+    const client = createApiClient(() => "era_runs_token", "http://127.0.0.1:8000");
+    await client.listRuns({ limit: 10, offset: 10, search: "Q4 revenue", tenantId: "acme" });
+    const deleted = await client.deleteRun("run-del-7");
+
+    expect(deleted).toEqual({ deleted: true, run_id: "run-del-7" });
+    const listReq = fetchMock.mock.calls[0]?.[0] as Request;
+    const listUrl = new URL(listReq.url);
+    expect(listUrl.pathname).toBe("/runs");
+    expect(listUrl.searchParams.get("limit")).toBe("10");
+    expect(listUrl.searchParams.get("offset")).toBe("10");
+    expect(listUrl.searchParams.get("search")).toBe("Q4 revenue");
+    expect(listUrl.searchParams.get("tenant_id")).toBe("acme");
+
+    const delReq = fetchMock.mock.calls[1]?.[0] as Request;
+    expect(delReq.method).toBe("DELETE");
+    expect(new URL(delReq.url).pathname).toBe("/runs/run-del-7");
+    expect(delReq.headers.get("Authorization")).toBe("Bearer era_runs_token");
+  });
 });

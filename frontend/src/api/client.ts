@@ -21,6 +21,9 @@ export type ReadinessResponse = components["schemas"]["ReadinessResponse"];
 export type AdminConfigResponse = components["schemas"]["AdminConfigResponse"];
 export type GraphStructureResponse = components["schemas"]["GraphStructureResponse"];
 export type PaginatedRunsResponse = components["schemas"]["PaginatedRunsResponse"];
+export type StoredRunSummary = components["schemas"]["StoredRunSummary"];
+export type RunDeleteResponse = components["schemas"]["RunDeleteResponse"];
+export type RunAuditResponse = components["schemas"]["RunAuditResponse"];
 export type ResearchRequest = components["schemas"]["ResearchRequest"];
 export type ResearchResponse = components["schemas"]["ResearchResponse"];
 export type ResearchPlan = components["schemas"]["ResearchPlan"];
@@ -50,8 +53,10 @@ export interface EnterpriseApiClient {
     limit?: number;
     offset?: number;
     search?: string;
+    tenantId?: string;
   }) => Promise<PaginatedRunsResponse>;
   getRunDetail: (runId: string) => Promise<RunDetailResponse>;
+  deleteRun: (runId: string) => Promise<RunDeleteResponse>;
   exportRun: (runId: string, format: ExportFormat) => Promise<ExportRunResult>;
   getAdminConfig: () => Promise<AdminConfigResponse>;
   verifyToken: (token: string) => Promise<void>;
@@ -125,13 +130,16 @@ export function createApiClient(
     },
 
     async listRuns(params): Promise<PaginatedRunsResponse> {
+      const trimmedSearch = params?.search?.trim();
+      const trimmedTenant = params?.tenantId?.trim();
       return unwrap(
         raw.GET("/runs", {
           params: {
             query: {
               limit: params?.limit ?? 20,
               offset: params?.offset ?? 0,
-              search: params?.search,
+              ...(trimmedSearch ? { search: trimmedSearch } : {}),
+              ...(trimmedTenant ? { tenant_id: trimmedTenant } : {}),
             },
           },
         }),
@@ -145,6 +153,15 @@ export function createApiClient(
           params: { path: { run_id: runId } },
         }),
         "Unable to load research run details.",
+      );
+    },
+
+    async deleteRun(runId: string): Promise<RunDeleteResponse> {
+      return unwrap(
+        raw.DELETE("/runs/{run_id}", {
+          params: { path: { run_id: runId } },
+        }),
+        "Unable to delete research run.",
       );
     },
 

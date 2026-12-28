@@ -70,9 +70,17 @@ export function WorkspaceHomePage() {
       <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold text-slate-900">Recent Runs</h2>
-          {runsQuery.isSuccess && (
-            <span className="text-xs text-slate-500">{runsQuery.data.total} stored</span>
-          )}
+          <div className="flex items-center gap-3">
+            {runsQuery.isSuccess && (
+              <span className="text-xs text-slate-500">{runsQuery.data.total} stored</span>
+            )}
+            <Link
+              to="/runs"
+              className="text-xs font-semibold text-indigo-700 hover:text-indigo-500"
+            >
+              View all runs &rarr;
+            </Link>
+          </div>
         </div>
         {runsQuery.isLoading ? (
           <p className="mt-3 text-sm text-slate-500">Loading recent runs...</p>
@@ -81,9 +89,14 @@ export function WorkspaceHomePage() {
         ) : runsQuery.data && runsQuery.data.items && runsQuery.data.items.length > 0 ? (
           <ul className="mt-3 divide-y divide-slate-100">
             {runsQuery.data.items.map((run) => (
-              <li key={run.run_id} className="flex items-center justify-between py-2.5 text-sm">
-                <span className="truncate font-medium text-slate-800">{run.query}</span>
-                <span className="ml-4 shrink-0 font-mono text-xs text-slate-500">{run.run_id}</span>
+              <li key={run.run_id} className="py-2.5 text-sm">
+                <Link
+                  to={`/runs/${encodeURIComponent(run.run_id)}`}
+                  className="flex items-center justify-between gap-4 rounded-lg px-2 py-1 transition hover:bg-slate-50"
+                >
+                  <span className="truncate font-medium text-slate-800">{run.query}</span>
+                  <span className="shrink-0 font-mono text-xs text-slate-500">{run.run_id}</span>
+                </Link>
               </li>
             ))}
           </ul>
