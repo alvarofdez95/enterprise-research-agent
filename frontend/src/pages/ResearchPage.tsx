@@ -4,6 +4,7 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { ApiClientError, type ToolName } from "../api/client";
 import { StreamAbortedError } from "../api/stream";
 import { useAuth } from "../auth/useAuth";
+import { ReportViewer } from "../components/ReportViewer";
 import { ResearchQueryForm } from "../components/ResearchQueryForm";
 import { ResearchStepper } from "../components/ResearchStepper";
 import {
@@ -253,67 +254,7 @@ export function ResearchPage() {
       )}
 
       {streamState.status === "completed" && streamState.result && (
-        <section
-          data-testid="research-result-summary"
-          className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-semibold text-slate-900">Report ready</h2>
-              <p className="mt-0.5 text-xs text-slate-500">
-                {streamState.result.evidence.length} evidence items ·{" "}
-                {streamState.result.total_tokens} tokens · {streamState.result.steps_executed} steps
-                · {streamState.result.tool_calls_executed} tool calls ·{" "}
-                {Math.round(streamState.result.total_duration_ms)} ms
-              </p>
-            </div>
-            <span
-              className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                streamState.result.citation_validation.is_valid
-                  ? "bg-emerald-100 text-emerald-800"
-                  : "bg-amber-100 text-amber-800"
-              }`}
-            >
-              {streamState.result.citation_validation.is_valid
-                ? "Citations verified"
-                : `${streamState.result.citation_validation.issues?.length ?? 0} citation issues`}
-            </span>
-          </div>
-
-          <div className="mt-4 rounded-xl border border-indigo-100 bg-indigo-50/50 px-4 py-3 text-xs text-indigo-950">
-            {streamState.result.report.generated_by_ai_notice}
-          </div>
-
-          <div className="mt-4 space-y-3">
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                Executive summary
-              </h3>
-              <p className="mt-1 text-sm leading-relaxed text-slate-800">
-                {streamState.result.report.executive_summary}
-              </p>
-            </div>
-
-            {streamState.result.report.key_findings &&
-              streamState.result.report.key_findings.length > 0 && (
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                    Key findings
-                  </h3>
-                  <ul className="mt-1.5 space-y-1.5 text-sm text-slate-800">
-                    {streamState.result.report.key_findings.map((finding, idx) => (
-                      <li key={`${finding.evidence_id}-${idx}`} className="flex items-start gap-2">
-                        <span className="mt-0.5 shrink-0 rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-indigo-800">
-                          [{finding.evidence_id}]
-                        </span>
-                        <span>{finding.claim}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-          </div>
-        </section>
+        <ReportViewer result={streamState.result} />
       )}
     </div>
   );
