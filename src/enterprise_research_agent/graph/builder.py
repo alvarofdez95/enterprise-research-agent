@@ -37,6 +37,7 @@ from enterprise_research_agent.observability.tracing import (
     start_node_span,
 )
 from enterprise_research_agent.prompts.research import (
+    build_followup_router_messages,
     build_repair_messages,
     build_router_messages,
     build_synthesis_messages,
@@ -46,6 +47,7 @@ from enterprise_research_agent.schemas.research import (
     DEFAULT_AI_TRANSPARENCY_NOTICE,
     ConversationTurn,
     Evidence,
+    ResearchDepth,
     ResearchPlan,
     ResearchReport,
     ToolName,
@@ -73,6 +75,8 @@ DEFAULT_FALLBACK_ORDER: tuple[ToolName, ...] = (
 StreamEventType = Literal[
     "run_started",
     "router_planned",
+    "deep_round_planned",
+    "deep_research_stopped",
     "tool_executed",
     "tool_failed",
     "tool_fallback_triggered",
@@ -164,6 +168,8 @@ class ResearchRunResult(BaseModel):
     run_id: str
     trace_id: str = ""
     conversation_id: str | None = None
+    depth: ResearchDepth = "standard"
+    rounds_executed: int = Field(default=1, ge=1)
     query: str
     plan: ResearchPlan
     evidence: list[Evidence] = Field(default_factory=list)
@@ -189,6 +195,34 @@ class ResearchRunResult(BaseModel):
         return self.report.to_markdown(evidence_map=evidence_map)
 
 
+def _has_actionable_limitations(limitations: Sequence[str]) -> bool:
+    return any(item.strip() for item in limitations)
+
+
+def _merge_research_plans(
+    base: ResearchPlan | None,
+    followup: ResearchPlan,
+    *,
+    round_number: int,
+) -> ResearchPlan:
+    if base is None:
+        return followup
+    merged_tools = list(dict.fromkeys([*base.tools, *followup.tools]))
+    merged_sub_queries: dict[ToolName, str] = {
+        **base.sub_queries,
+        **followup.sub_queries,
+    }
+    merged_sub_questions = [*base.sub_questions, *followup.sub_questions]
+    merged_reasoning = f"{base.reasoning} [Round {round_number}] {followup.reasoning}"
+    return ResearchPlan(
+        query=base.query,
+        tools=merged_tools,
+        sub_queries=merged_sub_queries,
+        sub_questions=merged_sub_questions,
+        reasoning=merged_reasoning,
+    )
+
+
 def build_research_graph(
     *,
     llm: LLMClient,
@@ -198,6 +232,7 @@ def build_research_graph(
     tool_timeout_seconds: float = 15.0,
     synthesis_max_tokens: int = 4096,
     max_repair_attempts: int = MAX_REPAIR_ATTEMPTS,
+    max_deep_rounds: int | None = None,
     enable_fallback: bool = True,
     fallback_order: Sequence[ToolName] | None = None,
     metrics: MetricsRegistry | None = None,
@@ -206,7 +241,12 @@ def build_research_graph(
     """Compile the multi-source research StateGraph with parallel tool fan-out and guardrails."""
     if max_repair_attempts < 0:
         raise ValueError("max_repair_attempts must be non-negative.")
+    if max_deep_rounds is not None and max_deep_rounds <= 0:
+        raise ValueError("max_deep_rounds must be positive.")
     guard = budget_guard or BudgetGuard()
+    effective_max_rounds = (
+        min(guard.max_rounds, max_deep_rounds) if max_deep_rounds is not None else guard.max_rounds
+    )
     active_fallback_order = tuple(fallback_order) if fallback_order else DEFAULT_FALLBACK_ORDER
 
     def _record_llm_usage(usage_entry: LLMUsage) -> float:
@@ -245,6 +285,7 @@ def build_research_graph(
                 state["query"],
                 available_tools=list(tools.keys()),
                 conversation_history=state["conversation_history"],
+                depth=state["depth"],
             )
             result = await llm.generate_structured(messages, ResearchPlan)
             plan = result.parsed
@@ -259,6 +300,7 @@ def build_research_graph(
                         for tool, query_text in plan.sub_queries.items()
                         if tool in allowed_tools
                     },
+                    sub_questions=plan.sub_questions,
                     reasoning=plan.reasoning,
                 )
 
@@ -271,6 +313,7 @@ def build_research_graph(
             span.set_attribute("gen_ai.usage.input_tokens", result.usage.input_tokens)
             span.set_attribute("gen_ai.usage.output_tokens", result.usage.output_tokens)
             span.set_attribute("era.tool_count", len(plan.tools))
+            span.set_attribute("era.depth", state["depth"])
             event = emit_audit_event(
                 run_id=state["run_id"],
                 trace_id=trace_id,
@@ -279,8 +322,11 @@ def build_research_graph(
                 tenant_id=state["tenant_id"],
                 duration_ms=(time.perf_counter() - started) * 1000.0,
                 details={
+                    "depth": state["depth"],
+                    "round": 1,
                     "tools_selected": ",".join(plan.tools),
                     "tool_count": len(plan.tools),
+                    "sub_question_count": len(plan.sub_questions),
                     "total_tokens": result.usage.total_tokens,
                     "provider": result.usage.provider,
                     "model": result.usage.model,
@@ -288,13 +334,15 @@ def build_research_graph(
             )
             return {
                 "plan": plan,
+                "active_plan": plan,
+                "research_round": 1,
                 "usage": [result.usage],
                 "steps_executed": 1,
                 "audit_trail": [event],
             }
 
     def fan_out_tools(state: ResearchState) -> list[Send] | str:
-        plan = state["plan"]
+        plan = state["active_plan"] or state["plan"]
         if plan is None or not plan.tools:
             return "fuse_evidence"
 
@@ -602,11 +650,21 @@ def build_research_graph(
         ) as span:
             guard.check_steps(state["steps_executed"], upcoming_steps=1)
 
+            plan = state["plan"]
+            previous_report = state["report"]
             messages = build_synthesis_messages(
                 state["query"],
                 state["fused_evidence"],
                 errors=state["errors"],
                 conversation_history=state["conversation_history"],
+                depth=state["depth"],
+                research_round=state["research_round"],
+                sub_questions=plan.sub_questions if plan is not None else (),
+                previous_limitations=(
+                    previous_report.limitations
+                    if previous_report is not None and state["research_round"] > 1
+                    else ()
+                ),
             )
             result = await llm.generate_structured(
                 messages,
@@ -621,6 +679,7 @@ def build_research_graph(
             _record_llm_usage(result.usage)
             span.set_attribute("gen_ai.usage.input_tokens", result.usage.input_tokens)
             span.set_attribute("gen_ai.usage.output_tokens", result.usage.output_tokens)
+            span.set_attribute("era.research_round", state["research_round"])
             event = emit_audit_event(
                 run_id=state["run_id"],
                 trace_id=trace_id,
@@ -630,7 +689,9 @@ def build_research_graph(
                 duration_ms=(time.perf_counter() - started) * 1000.0,
                 status="warning" if notice_overridden else "ok",
                 details={
+                    "round": state["research_round"],
                     "cited_count": len(enforced_report.cited_evidence_ids),
+                    "limitations_count": len(enforced_report.limitations),
                     "notice_overridden": notice_overridden,
                     "total_tokens": total_tokens,
                     "provider": result.usage.provider,
@@ -677,9 +738,11 @@ def build_research_graph(
                 duration_ms=(time.perf_counter() - started) * 1000.0,
                 status="ok" if validation.is_valid else "warning",
                 details={
+                    "round": state["research_round"],
                     "is_valid": validation.is_valid,
                     "valid_cited_count": len(validation.valid_cited_ids),
                     "issue_count": len(validation.issues),
+                    "limitations_count": len(report.limitations),
                     "repair_attempt": state["repair_attempts"],
                 },
             )
@@ -697,7 +760,118 @@ def build_research_graph(
             and state["repair_attempts"] < max_repair_attempts
         ):
             return "repair_report"
+
+        report = state["report"]
+        if (
+            state["depth"] == "deep"
+            and report is not None
+            and _has_actionable_limitations(report.limitations)
+        ):
+            affordable, _ = guard.can_afford_next_round(
+                current_round=state["research_round"],
+                current_steps=state["steps_executed"],
+                current_tool_calls=state["tool_calls_executed"],
+                usage_entries=state["usage"],
+                max_rounds_override=effective_max_rounds,
+            )
+            if affordable:
+                return "plan_followup"
         return END
+
+    async def plan_followup_node(state: ResearchState) -> dict[str, Any]:
+        started = time.perf_counter()
+        trace_id = state["trace_id"]
+        next_round = state["research_round"] + 1
+        with start_node_span(
+            "research.node.plan_followup",
+            trace_id=trace_id,
+            attributes={
+                "era.run_id": state["run_id"],
+                "era.node": "plan_followup",
+                "era.research_round": next_round,
+                "era.tenant_id": state["tenant_id"],
+            },
+        ) as span:
+            guard.check_rounds(state["research_round"], upcoming_rounds=1)
+            guard.check_steps(state["steps_executed"], upcoming_steps=1)
+
+            previous_report = state["report"]
+            limitations = list(previous_report.limitations) if previous_report is not None else []
+            messages = build_followup_router_messages(
+                state["query"],
+                available_tools=list(tools.keys()),
+                previous_plan=state["plan"],
+                existing_evidence=state["fused_evidence"],
+                limitations=limitations,
+                research_round=next_round,
+                max_rounds=effective_max_rounds,
+                conversation_history=state["conversation_history"],
+            )
+            result = await llm.generate_structured(messages, ResearchPlan)
+            followup_plan = result.parsed
+
+            remaining_tools = guard.remaining_tool_calls(state["tool_calls_executed"])
+            tool_cap = (
+                min(max_tools_per_query, remaining_tools)
+                if remaining_tools is not None
+                else max_tools_per_query
+            )
+            if tool_cap >= 1 and len(followup_plan.tools) > tool_cap:
+                allowed_tools = followup_plan.tools[:tool_cap]
+                followup_plan = ResearchPlan(
+                    query=followup_plan.query,
+                    tools=allowed_tools,
+                    sub_queries={
+                        tool: query_text
+                        for tool, query_text in followup_plan.sub_queries.items()
+                        if tool in allowed_tools
+                    },
+                    sub_questions=followup_plan.sub_questions,
+                    reasoning=followup_plan.reasoning,
+                )
+
+            guard.check_tool_calls(
+                state["tool_calls_executed"],
+                upcoming_tool_calls=len(followup_plan.tools),
+            )
+            total_tokens = guard.check_tokens([*state["usage"], result.usage])
+            _record_llm_usage(result.usage)
+            merged_plan = _merge_research_plans(
+                state["plan"],
+                followup_plan,
+                round_number=next_round,
+            )
+            span.set_attribute("gen_ai.usage.input_tokens", result.usage.input_tokens)
+            span.set_attribute("gen_ai.usage.output_tokens", result.usage.output_tokens)
+            span.set_attribute("era.tool_count", len(followup_plan.tools))
+            span.set_attribute("era.sub_question_count", len(followup_plan.sub_questions))
+            event = emit_audit_event(
+                run_id=state["run_id"],
+                trace_id=trace_id,
+                event_type="deep_round_planned",
+                node="plan_followup",
+                tenant_id=state["tenant_id"],
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                details={
+                    "round": next_round,
+                    "max_rounds": effective_max_rounds,
+                    "tools_selected": ",".join(followup_plan.tools),
+                    "tool_count": len(followup_plan.tools),
+                    "sub_question_count": len(followup_plan.sub_questions),
+                    "limitations_count": len(limitations),
+                    "total_tokens": total_tokens,
+                    "provider": result.usage.provider,
+                    "model": result.usage.model,
+                },
+            )
+            return {
+                "plan": merged_plan,
+                "active_plan": followup_plan,
+                "research_round": next_round,
+                "usage": [result.usage],
+                "steps_executed": 1,
+                "audit_trail": [event],
+            }
 
     async def repair_report_node(state: ResearchState) -> dict[str, Any]:
         started = time.perf_counter()
@@ -776,6 +950,7 @@ def build_research_graph(
     builder.add_node("synthesize", synthesize_node)
     builder.add_node("validate_citations", validate_citations_node)
     builder.add_node("repair_report", repair_report_node)
+    builder.add_node("plan_followup", plan_followup_node)
 
     builder.add_edge(START, "router")
     builder.add_conditional_edges(
@@ -794,9 +969,18 @@ def build_research_graph(
     builder.add_conditional_edges(
         "validate_citations",
         route_after_validation,
-        {"repair_report": "repair_report", END: END},
+        {
+            "repair_report": "repair_report",
+            "plan_followup": "plan_followup",
+            END: END,
+        },
     )
     builder.add_edge("repair_report", "validate_citations")
+    builder.add_conditional_edges(
+        "plan_followup",
+        fan_out_tools,
+        ["execute_tool", "fuse_evidence"],
+    )
 
     return builder.compile()
 
@@ -804,6 +988,7 @@ def build_research_graph(
 async def run_research(
     query: str,
     *,
+    depth: ResearchDepth = "standard",
     llm: LLMClient | None = None,
     tools: Mapping[ToolName, ResearchTool] | None = None,
     settings: Settings | None = None,
@@ -824,6 +1009,7 @@ async def run_research(
         max_steps=active_settings.max_agent_steps,
         max_tokens=active_settings.max_tokens_budget,
         max_tool_calls=active_settings.max_tools_per_query,
+        max_rounds=active_settings.deep_research_max_rounds,
     )
     active_pricing = (
         pricing_overrides
@@ -845,6 +1031,7 @@ async def run_research(
             budget_guard=active_guard,
             tool_timeout_seconds=active_settings.tool_timeout_seconds,
             synthesis_max_tokens=active_settings.synthesis_max_tokens,
+            max_deep_rounds=active_guard.max_rounds,
             enable_fallback=active_settings.router_fallback_enabled,
             metrics=metrics,
             pricing_overrides=active_pricing,
@@ -860,6 +1047,7 @@ async def run_research(
         attributes={
             "era.run_id": active_run_id,
             "era.tenant_id": tenant_id,
+            "era.depth": depth,
             "llm.provider": active_llm.provider,
             "llm.model": active_llm.model,
         },
@@ -872,10 +1060,12 @@ async def run_research(
             node="orchestrator",
             tenant_id=tenant_id,
             details={
+                "depth": depth,
                 "llm_provider": active_llm.provider,
                 "llm_model": active_llm.model,
                 "max_steps": active_guard.max_steps,
                 "max_tool_calls": active_guard.max_tool_calls,
+                "max_rounds": active_guard.max_rounds,
                 "max_tokens": active_guard.max_tokens,
             },
         )
@@ -884,10 +1074,13 @@ async def run_research(
             "run_id": active_run_id,
             "trace_id": active_trace_id,
             "query": query,
+            "depth": depth,
+            "research_round": 1,
             "tenant_id": tenant_id,
             "conversation_id": conversation_id,
             "conversation_history": list(conversation_history),
             "plan": None,
+            "active_plan": None,
             "raw_evidence": [],
             "fused_evidence": [],
             "report": None,
@@ -931,6 +1124,36 @@ async def run_research(
         if plan is None or report is None or validation is None:
             raise RuntimeError("Research graph terminated without producing complete artifacts.")
 
+        rounds_executed = max(1, final_state["research_round"])
+        trailing_events: list[AuditEvent] = []
+        if depth == "deep" and _has_actionable_limitations(report.limitations):
+            affordable, stop_reason = active_guard.can_afford_next_round(
+                current_round=rounds_executed,
+                current_steps=final_state["steps_executed"],
+                current_tool_calls=final_state["tool_calls_executed"],
+                usage_entries=final_state["usage"],
+            )
+            if not affordable and stop_reason is not None:
+                stop_status: AuditStatus = (
+                    "ok" if stop_reason.startswith("max_rounds") else "warning"
+                )
+                trailing_events.append(
+                    emit_audit_event(
+                        run_id=active_run_id,
+                        trace_id=active_trace_id,
+                        event_type="deep_research_stopped",
+                        node="orchestrator",
+                        tenant_id=tenant_id,
+                        status=stop_status,
+                        details={
+                            "round": rounds_executed,
+                            "max_rounds": active_guard.max_rounds,
+                            "reason": stop_reason,
+                            "remaining_limitations": len(report.limitations),
+                        },
+                    )
+                )
+
         total_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         estimated_cost_usd = estimate_usage_cost_usd(
             final_state["usage"],
@@ -951,6 +1174,8 @@ async def run_research(
             duration_ms=total_duration_ms,
             status=run_status,
             details={
+                "depth": depth,
+                "rounds_executed": rounds_executed,
                 "steps_executed": final_state["steps_executed"],
                 "tool_calls_executed": final_state["tool_calls_executed"],
                 "repair_attempts": final_state["repair_attempts"],
@@ -964,6 +1189,8 @@ async def run_research(
             run_id=active_run_id,
             trace_id=active_trace_id,
             conversation_id=conversation_id,
+            depth=depth,
+            rounds_executed=rounds_executed,
             query=query,
             plan=plan,
             evidence=final_state["fused_evidence"],
@@ -976,13 +1203,14 @@ async def run_research(
             tool_calls_executed=final_state["tool_calls_executed"],
             repair_attempts=final_state["repair_attempts"],
             total_duration_ms=total_duration_ms,
-            audit_trail=[*final_state["audit_trail"], end_event],
+            audit_trail=[*final_state["audit_trail"], *trailing_events, end_event],
         )
 
 
 async def stream_research(
     query: str,
     *,
+    depth: ResearchDepth = "standard",
     llm: LLMClient | None = None,
     tools: Mapping[ToolName, ResearchTool] | None = None,
     settings: Settings | None = None,
@@ -1006,6 +1234,7 @@ async def stream_research(
         max_steps=active_settings.max_agent_steps,
         max_tokens=active_settings.max_tokens_budget,
         max_tool_calls=active_settings.max_tools_per_query,
+        max_rounds=active_settings.deep_research_max_rounds,
     )
     active_pricing = (
         pricing_overrides
@@ -1027,6 +1256,7 @@ async def stream_research(
             budget_guard=active_guard,
             tool_timeout_seconds=active_settings.tool_timeout_seconds,
             synthesis_max_tokens=active_settings.synthesis_max_tokens,
+            max_deep_rounds=active_guard.max_rounds,
             enable_fallback=active_settings.router_fallback_enabled,
             metrics=metrics,
             pricing_overrides=active_pricing,
@@ -1042,6 +1272,7 @@ async def stream_research(
         attributes={
             "era.run_id": active_run_id,
             "era.tenant_id": tenant_id,
+            "era.depth": depth,
             "llm.provider": active_llm.provider,
             "llm.model": active_llm.model,
         },
@@ -1054,10 +1285,12 @@ async def stream_research(
             node="orchestrator",
             tenant_id=tenant_id,
             details={
+                "depth": depth,
                 "llm_provider": active_llm.provider,
                 "llm_model": active_llm.model,
                 "max_steps": active_guard.max_steps,
                 "max_tool_calls": active_guard.max_tool_calls,
+                "max_rounds": active_guard.max_rounds,
                 "max_tokens": active_guard.max_tokens,
             },
         )
@@ -1066,10 +1299,13 @@ async def stream_research(
             "run_id": active_run_id,
             "trace_id": active_trace_id,
             "query": query,
+            "depth": depth,
+            "research_round": 1,
             "tenant_id": tenant_id,
             "conversation_id": conversation_id,
             "conversation_history": list(conversation_history),
             "plan": None,
+            "active_plan": None,
             "raw_evidence": [],
             "fused_evidence": [],
             "report": None,
@@ -1084,6 +1320,8 @@ async def stream_research(
         }
 
         plan: ResearchPlan | None = None
+        active_plan: ResearchPlan | None = None
+        research_round = 1
         fused_evidence: list[Evidence] = []
         report: ResearchReport | None = None
         validation: CitationValidationResult | None = None
@@ -1106,6 +1344,10 @@ async def stream_research(
 
                     if "plan" in update and isinstance(update["plan"], ResearchPlan):
                         plan = update["plan"]
+                    if "active_plan" in update and isinstance(update["active_plan"], ResearchPlan):
+                        active_plan = update["active_plan"]
+                    if "research_round" in update and isinstance(update["research_round"], int):
+                        research_round = max(1, update["research_round"])
                     if "fused_evidence" in update and isinstance(update["fused_evidence"], list):
                         fused_evidence = list(update["fused_evidence"])
                     if "report" in update and isinstance(update["report"], ResearchReport):
@@ -1140,6 +1382,17 @@ async def stream_research(
                                 audit,
                                 event_type="router_planned",
                                 data={"plan": plan.model_dump(mode="json")},
+                            )
+                        elif node_name == "plan_followup" and plan is not None:
+                            round_plan = active_plan or plan
+                            yield _stream_event_from_audit(
+                                audit,
+                                event_type="deep_round_planned",
+                                data={
+                                    "plan": round_plan.model_dump(mode="json"),
+                                    "merged_plan": plan.model_dump(mode="json"),
+                                    "round": research_round,
+                                },
                             )
                         elif node_name == "execute_tool":
                             tool_event_type: StreamEventType = (
@@ -1195,6 +1448,38 @@ async def stream_research(
                     "Research graph terminated without producing complete artifacts."
                 )
 
+            if depth == "deep" and _has_actionable_limitations(report.limitations):
+                affordable, stop_reason = active_guard.can_afford_next_round(
+                    current_round=research_round,
+                    current_steps=steps_executed,
+                    current_tool_calls=tool_calls_executed,
+                    usage_entries=usage,
+                )
+                if not affordable and stop_reason is not None:
+                    stop_status: AuditStatus = (
+                        "ok" if stop_reason.startswith("max_rounds") else "warning"
+                    )
+                    stop_event = emit_audit_event(
+                        run_id=active_run_id,
+                        trace_id=active_trace_id,
+                        event_type="deep_research_stopped",
+                        node="orchestrator",
+                        tenant_id=tenant_id,
+                        status=stop_status,
+                        details={
+                            "round": research_round,
+                            "max_rounds": active_guard.max_rounds,
+                            "reason": stop_reason,
+                            "remaining_limitations": len(report.limitations),
+                        },
+                    )
+                    audit_trail.append(stop_event)
+                    yield _stream_event_from_audit(
+                        stop_event,
+                        event_type="deep_research_stopped",
+                        data=dict(stop_event.details),
+                    )
+
             total_duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
             estimated_cost_usd = estimate_usage_cost_usd(
                 usage,
@@ -1213,6 +1498,8 @@ async def stream_research(
                 duration_ms=total_duration_ms,
                 status=run_status,
                 details={
+                    "depth": depth,
+                    "rounds_executed": research_round,
                     "steps_executed": steps_executed,
                     "tool_calls_executed": tool_calls_executed,
                     "repair_attempts": repair_attempts,
@@ -1227,6 +1514,8 @@ async def stream_research(
                 run_id=active_run_id,
                 trace_id=active_trace_id,
                 conversation_id=conversation_id,
+                depth=depth,
+                rounds_executed=research_round,
                 query=query,
                 plan=plan,
                 evidence=fused_evidence,
@@ -1248,6 +1537,8 @@ async def stream_research(
                 "run_id": result.run_id,
                 "trace_id": result.trace_id,
                 "conversation_id": result.conversation_id,
+                "depth": result.depth,
+                "rounds_executed": result.rounds_executed,
                 "query": result.query,
                 "plan": result.plan.model_dump(mode="json"),
                 "evidence": [ev.model_dump(mode="json") for ev in result.evidence],

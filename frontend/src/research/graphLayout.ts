@@ -162,6 +162,7 @@ export function buildGraphLayout(graph: GraphStructureResponse): GraphLayoutResu
     "fallback_tool",
     "fuse_evidence",
     "synthesize",
+    "plan_followup",
     "validate_citations",
     "repair_report",
     "__end__",
@@ -188,6 +189,9 @@ export function buildGraphLayout(graph: GraphStructureResponse): GraphLayoutResu
       layerMap.set("fallback_tool", 3);
     }
     layerMap.set("synthesize", 4);
+    if (nodeSet.has("plan_followup")) {
+      layerMap.set("plan_followup", 5);
+    }
     layerMap.set("validate_citations", 5);
     layerMap.set("repair_report", 5);
     layerMap.set("__end__", 6);

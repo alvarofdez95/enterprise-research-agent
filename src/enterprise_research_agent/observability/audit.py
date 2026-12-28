@@ -15,6 +15,8 @@ from enterprise_research_agent.observability.tracing import current_trace_id
 AuditEventType = Literal[
     "run_started",
     "router_planned",
+    "deep_round_planned",
+    "deep_research_stopped",
     "tool_executed",
     "tool_failed",
     "tool_fallback_triggered",

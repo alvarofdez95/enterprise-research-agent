@@ -137,6 +137,7 @@ export interface ResearchStreamState {
   runId: string | null;
   query: string;
   depth: ResearchDepth;
+  researchRound: number;
   enabledSources: ToolName[];
   phases: Record<ResearchPhaseId, PhaseProgress>;
   plan: ResearchPlan | null;
@@ -168,6 +169,7 @@ export function createInitialResearchStreamState(): ResearchStreamState {
     runId: null,
     query: "",
     depth: "standard",
+    researchRound: 1,
     enabledSources: [...ALL_RESEARCH_SOURCES],
     phases: createInitialPhases(),
     plan: null,
@@ -318,6 +320,80 @@ function applyStreamEvent(
         plan,
         tools: plannedTools,
         phases,
+        events,
+      };
+    }
+
+    case "deep_round_planned": {
+      const roundPlan = event.data?.plan ?? null;
+      const mergedPlan = event.data?.merged_plan ?? roundPlan ?? state.plan;
+      const nextRound =
+        readNumber(event.data?.round) ?? readNumber(event.details.round) ?? state.researchRound + 1;
+
+      const updatedTools = [...state.tools];
+      const followupTools = roundPlan?.tools ?? [];
+      for (const tool of followupTools) {
+        const subQuery = roundPlan?.sub_queries?.[tool] ?? null;
+        const existingIdx = updatedTools.findIndex((entry) => entry.tool === tool);
+        if (existingIdx >= 0) {
+          updatedTools[existingIdx] = {
+            tool,
+            subQuery,
+            status: "running",
+            evidenceCount: null,
+            durationMs: null,
+            error: null,
+            timedOut: false,
+          };
+        } else {
+          updatedTools.push({
+            tool,
+            subQuery,
+            status: "running",
+            evidenceCount: null,
+            durationMs: null,
+            error: null,
+            timedOut: false,
+          });
+        }
+      }
+
+      phases.plan = {
+        status: "completed",
+        durationMs: event.duration_ms,
+        detail: `Round ${nextRound} follow-up (${followupTools.length} ${
+          followupTools.length === 1 ? "source" : "sources"
+        })`,
+      };
+      phases.tools = {
+        status: followupTools.length > 0 ? "running" : "completed",
+        durationMs: null,
+        detail:
+          followupTools.length > 0
+            ? `Round ${nextRound}: querying ${followupTools.length} ${
+                followupTools.length === 1 ? "source" : "sources"
+              }`
+            : `Round ${nextRound}: no additional tools`,
+      };
+      phases.fusion = { status: "pending", durationMs: null, detail: null };
+      phases.synthesis = { status: "pending", durationMs: null, detail: null };
+      phases.validation = { status: "pending", durationMs: null, detail: null };
+
+      return {
+        ...state,
+        runId,
+        researchRound: nextRound,
+        plan: mergedPlan,
+        tools: updatedTools,
+        phases,
+        events,
+      };
+    }
+
+    case "deep_research_stopped": {
+      return {
+        ...state,
+        runId,
         events,
       };
     }
@@ -569,6 +645,7 @@ function applyStreamEvent(
         ...state,
         status: "completed",
         runId: result?.run_id ?? runId,
+        researchRound: result?.rounds_executed ?? state.researchRound,
         plan: result?.plan ?? state.plan,
         report: result?.report ?? state.report,
         citationValidation: result?.citation_validation ?? state.citationValidation,
@@ -632,6 +709,7 @@ export function researchStreamReducer(
         runId: null,
         query: action.query,
         depth: action.depth,
+        researchRound: 1,
         enabledSources: [...action.enabledSources],
         phases,
         plan: null,

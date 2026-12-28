@@ -11,6 +11,7 @@ BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
     {"web_search", "sql_query", "rag", "mcp", "confluence"}
 )
 ToolName = Annotated[str, Field(pattern=TOOL_NAME_PATTERN)]
+ResearchDepth = Literal["standard", "deep"]
 SourceTrustLevel = Literal["verified_internal", "internal_unverified", "external_untrusted"]
 
 EVIDENCE_ID_PATTERN = r"^E[1-9]\d*$"
@@ -60,6 +61,7 @@ class ResearchPlan(BaseModel):
     query: str = Field(min_length=1)
     tools: list[ToolName] = Field(min_length=1)
     sub_queries: dict[ToolName, str] = Field(default_factory=dict)
+    sub_questions: list[str] = Field(default_factory=list)
     reasoning: str = Field(min_length=1)
 
     @field_validator("query", "reasoning")
@@ -74,6 +76,21 @@ class ResearchPlan(BaseModel):
     @classmethod
     def _deduplicate_tools(cls, value: list[ToolName]) -> list[ToolName]:
         return list(dict.fromkeys(value))
+
+    @field_validator("sub_questions")
+    @classmethod
+    def _clean_sub_questions(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            stripped = item.strip()
+            if not stripped:
+                continue
+            key = stripped.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(stripped)
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_sub_queries(self) -> "ResearchPlan":

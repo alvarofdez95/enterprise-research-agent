@@ -11,7 +11,12 @@ from enterprise_research_agent.rag.models import (
     DocumentSummary,
     ErasureRecord,
 )
-from enterprise_research_agent.schemas.research import Evidence, ResearchPlan, ResearchReport
+from enterprise_research_agent.schemas.research import (
+    Evidence,
+    ResearchDepth,
+    ResearchPlan,
+    ResearchReport,
+)
 from enterprise_research_agent.services.citations import CitationValidationResult
 from enterprise_research_agent.storage.runs import RunStatus, StoredRunSummary
 
@@ -33,6 +38,13 @@ class ResearchRequest(BaseModel):
         max_length=128,
         description=(
             "Optional tenant-scoped conversation identifier enabling multi-turn follow-up memory."
+        ),
+    )
+    depth: ResearchDepth = Field(
+        default="standard",
+        description=(
+            "Research execution depth: 'standard' executes a single pass; 'deep' decomposes "
+            "sub-questions and runs a bounded follow-up round when limitations are detected."
         ),
     )
     include_markdown: bool = True
@@ -61,6 +73,8 @@ class ResearchResponse(BaseModel):
     run_id: str
     trace_id: str | None = None
     conversation_id: str | None = None
+    depth: ResearchDepth = "standard"
+    rounds_executed: int = Field(default=1, ge=1)
     query: str
     plan: ResearchPlan
     evidence: list[Evidence]

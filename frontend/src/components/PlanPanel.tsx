@@ -43,6 +43,22 @@ export function PlanPanel({ plan, auditTrail }: PlanPanelProps) {
         </p>
       </div>
 
+      {plan.sub_questions && plan.sub_questions.length > 0 && (
+        <div
+          data-testid="plan-sub-questions"
+          className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-4"
+        >
+          <p className="text-xs font-semibold uppercase tracking-wide text-indigo-700">
+            Decomposed sub-questions ({plan.sub_questions.length})
+          </p>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-indigo-950">
+            {plan.sub_questions.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ol>
+        </div>
+      )}
+
       <div>
         <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
           Selected tools &amp; sub-queries

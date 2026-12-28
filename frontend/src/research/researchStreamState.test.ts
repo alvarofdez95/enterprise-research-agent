@@ -175,4 +175,59 @@ describe("researchStreamReducer", () => {
     expect(state.phases.tools.status).toBe("cancelled");
     expect(state.phases.fusion.status).toBe("pending");
   });
+
+  it("advances researchRound and queues follow-up tools on deep_round_planned", () => {
+    let state = researchStreamReducer(createInitialResearchStreamState(), {
+      type: "START_STREAM",
+      query: "Compare Q4 revenue and SLA policy",
+      depth: "deep",
+      enabledSources: [...ALL_RESEARCH_SOURCES],
+    });
+    state = researchStreamReducer(state, {
+      type: "STREAM_EVENT",
+      event: makeEvent("router_planned", {
+        node: "router",
+        data: {
+          plan: {
+            query: "Compare Q4 revenue and SLA policy",
+            tools: ["sql_query"],
+            sub_queries: { sql_query: "Q4 revenue" },
+            sub_questions: ["What was Q4 revenue?"],
+            reasoning: "Round 1 SQL.",
+          },
+        },
+      }),
+    });
+    state = researchStreamReducer(state, {
+      type: "STREAM_EVENT",
+      event: makeEvent("deep_round_planned", {
+        node: "plan_followup",
+        duration_ms: 14,
+        details: { round: 2 },
+        data: {
+          round: 2,
+          plan: {
+            query: "Compare Q4 revenue and SLA policy",
+            tools: ["rag"],
+            sub_queries: { rag: "SLA retention" },
+            sub_questions: ["What SLA applies?"],
+            reasoning: "Round 2 RAG.",
+          },
+          merged_plan: {
+            query: "Compare Q4 revenue and SLA policy",
+            tools: ["sql_query", "rag"],
+            sub_queries: { sql_query: "Q4 revenue", rag: "SLA retention" },
+            sub_questions: ["What was Q4 revenue?", "What SLA applies?"],
+            reasoning: "Round 1 SQL. [Round 2] Round 2 RAG.",
+          },
+        },
+      }),
+    });
+
+    expect(state.researchRound).toBe(2);
+    expect(state.plan?.tools).toEqual(["sql_query", "rag"]);
+    expect(state.tools.find((t) => t.tool === "rag")?.status).toBe("running");
+    expect(state.phases.tools.status).toBe("running");
+    expect(state.phases.synthesis.status).toBe("pending");
+  });
 });

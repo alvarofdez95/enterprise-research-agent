@@ -11,8 +11,10 @@ import * as downloadUtils from "../utils/download";
 import { ReportViewer } from "./ReportViewer";
 
 function makeResearchResult(overrides: Partial<ResearchResponse> = {}): ResearchResponse {
-  return {
+  const base: ResearchResponse = {
     run_id: "run-viewer-1",
+    depth: "standard",
+    rounds_executed: 1,
     query: "Compare Q4 revenue, draft policy, and external market update",
     plan: {
       query: "Compare Q4 revenue, draft policy, and external market update",
@@ -87,8 +89,8 @@ function makeResearchResult(overrides: Partial<ResearchResponse> = {}): Research
       `*${CANONICAL_ART50_NOTICE}*`,
     ].join("\n"),
     audit_trail: [],
-    ...overrides,
   };
+  return Object.assign(base, overrides);
 }
 
 function renderReportViewer(result: ResearchResponse) {

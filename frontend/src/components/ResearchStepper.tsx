@@ -123,6 +123,14 @@ export function ResearchStepper({ state }: ResearchStepperProps) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {state.depth === "deep" && (
+            <span
+              data-testid="stepper-round-badge"
+              className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-medium text-indigo-800"
+            >
+              Deep · Round {state.researchRound}
+            </span>
+          )}
           {state.repaired && (
             <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-medium text-indigo-800">
               Citation repair #{state.repairAttempt}

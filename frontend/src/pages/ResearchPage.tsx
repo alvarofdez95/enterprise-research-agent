@@ -102,6 +102,7 @@ export function ResearchPage() {
       await apiClient.streamResearch(
         {
           query: trimmed,
+          depth,
           include_markdown: true,
           include_audit_trail: true,
         },

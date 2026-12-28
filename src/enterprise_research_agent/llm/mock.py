@@ -178,7 +178,7 @@ class MockLLM:
         if schema in self._structured_map:
             parsed = self._structured_map[schema]
         elif schema is ResearchPlan:
-            parsed = self._build_heuristic_plan(_extract_last_user_message(messages))
+            parsed = self._build_heuristic_plan(messages)
         elif schema is ResearchReport:
             parsed = self._build_deterministic_report(messages)
         else:
@@ -208,7 +208,107 @@ class MockLLM:
         return selected
 
     @staticmethod
-    def _build_heuristic_plan(raw_user_message: str) -> ResearchPlan:
+    def _decompose_sub_questions(query: str, selected_tools: Sequence[ToolName]) -> list[str]:
+        parts = [
+            segment.strip(" ?.;,")
+            for segment in re.split(
+                r"\s+(?:and|versus|vs\.?|against|with|y|contra|con)\s+",
+                query,
+                flags=re.IGNORECASE,
+            )
+            if segment.strip(" ?.;,")
+        ]
+        questions: list[str] = []
+        if len(parts) >= 2:
+            for part in parts[:4]:
+                questions.append(f"What verified evidence addresses: {part}?")
+        else:
+            questions.append(f"What primary internal or factual evidence answers: {query}?")
+            for tool in selected_tools[:3]:
+                questions.append(
+                    f"What supporting details or constraints come from {tool} for: {query}?"
+                )
+        return questions
+
+    @staticmethod
+    def _extract_available_tools_from_system(messages: Sequence[LLMMessage]) -> list[ToolName]:
+        for msg in messages:
+            if msg.role == "system" and "Available tools:" in msg.content:
+                tail = msg.content.split("Available tools:", 1)[1]
+                return re.findall(r"\b([a-z][a-z0-9_-]{1,63})\s*\(", tail)
+        return []
+
+    @staticmethod
+    def _build_followup_plan(
+        raw_user_message: str,
+        available_tools: Sequence[ToolName],
+    ) -> ResearchPlan:
+        query = MockLLM._extract_research_question(raw_user_message)
+        used_match = re.search(
+            r"<tools_used>(.*?)</tools_used>",
+            raw_user_message,
+            flags=re.DOTALL,
+        )
+        used_tools = (
+            [item.strip() for item in used_match.group(1).split(",") if item.strip()]
+            if used_match
+            else []
+        )
+        lim_match = re.search(
+            r"<previous_limitations>(.*?)</previous_limitations>",
+            raw_user_message,
+            flags=re.DOTALL,
+        )
+        limitations = (
+            [line.lstrip("- ").strip() for line in lim_match.group(1).splitlines() if line.strip()]
+            if lim_match
+            else []
+        )
+        limitations_text = " ".join(limitations)
+        matched = MockLLM._match_tools(limitations_text)
+        allowed = list(available_tools) or ["rag", "confluence", "sql_query", "web_search", "mcp"]
+        unused_matched = [t for t in matched if t in allowed and t not in used_tools]
+        unused_any = [t for t in allowed if t not in used_tools]
+
+        if unused_matched:
+            selected = unused_matched[:2]
+        elif unused_any:
+            selected = unused_any[:1]
+        elif matched:
+            selected = [t for t in matched if t in allowed][:1] or [allowed[0]]
+        else:
+            selected = [used_tools[0]] if used_tools and used_tools[0] in allowed else [allowed[0]]
+
+        gap_focus = limitations[0] if limitations else "verify remaining evidence gaps"
+        sub_questions = [f"Resolve gap: {item}" for item in limitations[:3]] or [
+            f"Gather follow-up evidence to verify: {query}"
+        ]
+        sub_queries: dict[ToolName, str] = {
+            tool: f"{query} | Gap follow-up: {gap_focus}" for tool in selected
+        }
+        return ResearchPlan(
+            query=query or "general research query",
+            tools=selected,
+            sub_queries=sub_queries,
+            sub_questions=sub_questions,
+            reasoning=(
+                f"Deep research follow-up selected {', '.join(selected)} to close prior-round "
+                "limitations."
+            ),
+        )
+
+    @staticmethod
+    def _build_heuristic_plan(messages: Sequence[LLMMessage]) -> ResearchPlan:
+        raw_user_message = _extract_last_user_message(messages)
+        available_tools = MockLLM._extract_available_tools_from_system(messages)
+
+        if "<previous_limitations>" in raw_user_message:
+            return MockLLM._build_followup_plan(raw_user_message, available_tools)
+
+        is_deep = "Research depth: deep" in raw_user_message or any(
+            msg.role == "system" and "Deep research mode is active" in msg.content
+            for msg in messages
+        )
         current_query = raw_user_message
         prior_questions: list[str] = []
         if "<conversation_history>" in raw_user_message:
@@ -228,6 +328,14 @@ class MockLLM:
                 )
                 if q.strip()
             ]
+        elif is_deep:
+            match = re.search(
+                r"Research question:\s*\n(.+?)(?:\n\nDecompose the question|\Z)",
+                raw_user_message,
+                flags=re.DOTALL,
+            )
+            if match:
+                current_query = match.group(1).strip()
 
         selected = MockLLM._match_tools(current_query)
         inherited_context = False
@@ -244,22 +352,30 @@ class MockLLM:
             else current_query
         )
         sub_queries: dict[ToolName, str] = {tool: effective_sub_query for tool in selected}
+        sub_questions = MockLLM._decompose_sub_questions(current_query, selected) if is_deep else []
         reasoning = f"Deterministic offline routing selected {', '.join(selected)} " + (
             "using prior conversation history context."
             if inherited_context
+            else "with deep sub-question decomposition."
+            if is_deep
             else "based on query domain terms."
         )
         return ResearchPlan(
             query=current_query or "general research query",
             tools=selected,
             sub_queries=sub_queries,
+            sub_questions=sub_questions,
             reasoning=reasoning,
         )
 
     @staticmethod
     def _extract_research_question(user_message: str) -> str:
+        stop_tokens = (
+            r"Retrieved evidence:|<tools_used>|<previous_limitations>|"
+            r"<existing_evidence_summary>|Plan a focused"
+        )
         match = re.search(
-            r"Research question:\s*\n(.+?)(?:\n\nRetrieved evidence:|\Z)",
+            rf"Research question:\s*\n(.+?)(?:\n\n(?:{stop_tokens})|\Z)",
             user_message,
             flags=re.DOTALL,
         )
@@ -271,6 +387,12 @@ class MockLLM:
     def _build_deterministic_report(messages: Sequence[LLMMessage]) -> ResearchReport:
         raw_user_message = _extract_last_user_message(messages)
         user_query = MockLLM._extract_research_question(raw_user_message)
+        deep_round_match = re.search(
+            r"Research depth:\s*deep\s*\(round\s*(\d+)\)",
+            raw_user_message,
+        )
+        deep_round = int(deep_round_match.group(1)) if deep_round_match else None
+
         all_text = "\n".join(m.content for m in messages)
         if "<evidence_set" in all_text:
             found_ids = list(dict.fromkeys(_EVIDENCE_TAG_RE.findall(all_text)))
@@ -290,13 +412,32 @@ class MockLLM:
             if found_ids
             else " No external evidence IDs were supplied in the prompt."
         )
+        if deep_round == 1:
+            limitations = [
+                "Initial deep-research pass completed; complementary cross-source evidence "
+                "recommended to close remaining sub-question gaps."
+            ]
+            analysis = (
+                f"Deterministic mock deep analysis (round 1) generated for '{user_query}'."
+                f"{summary_suffix}"
+            )
+        elif deep_round is not None and deep_round >= 2:
+            limitations = []
+            analysis = (
+                f"Multi-round deterministic deep synthesis (round {deep_round}) consolidated "
+                f"evidence for '{user_query}'.{summary_suffix}"
+            )
+        else:
+            limitations = [
+                "Generated by MockLLM in offline mode; enable a live LLM for deep synthesis."
+            ]
+            analysis = f"Deterministic mock analysis generated for '{user_query}'.{summary_suffix}"
+
         return ResearchReport(
             query=user_query,
             executive_summary=f"Offline synthesis completed for query.{summary_suffix}",
             key_findings=findings,
-            analysis=(f"Deterministic mock analysis generated for '{user_query}'.{summary_suffix}"),
-            limitations=[
-                "Generated by MockLLM in offline mode; enable a live LLM for deep synthesis."
-            ],
+            analysis=analysis,
+            limitations=limitations,
             cited_evidence_ids=found_ids,
         )

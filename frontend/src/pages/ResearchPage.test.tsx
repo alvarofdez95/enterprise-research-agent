@@ -19,6 +19,8 @@ function encodeSse(event: ResearchStreamEvent): Uint8Array {
 function makeFinalResponse(runId: string, query: string): ResearchResponse {
   return {
     run_id: runId,
+    depth: "standard",
+    rounds_executed: 1,
     query,
     plan: {
       query,
@@ -145,10 +147,12 @@ describe("ResearchPage live streaming UI", () => {
     await user.click(screen.getByRole("button", { name: /Run research/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/Enter a research question/i);
 
-    // Select Deep mode and verify honest hint appears.
+    // Select Deep mode and verify live multi-round hint appears.
     await user.click(screen.getByRole("radio", { name: /Deep/i }));
     expect(screen.getByRole("radio", { name: /Deep/i })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByText(/Multi-round backend iteration activates/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Deep mode decomposes the question into sub-questions/i),
+    ).toBeInTheDocument();
 
     // Clicking a sample query populates textarea and counter.
     await user.click(screen.getByRole("button", { name: /Compare Q4 Enterprise Cloud revenue/i }));
@@ -461,5 +465,133 @@ describe("ResearchPage live streaming UI", () => {
     expect(errorBanner).toHaveTextContent("Max token budget exceeded.");
     expect(errorBanner).toHaveTextContent("run-err-42");
     expect(screen.getByTestId("phase-plan")).toHaveAttribute("data-status", "error");
+  });
+
+  it("sends depth='deep' to /research/stream, tracks Round 2 progress, and renders sub-questions", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    const queryText = "Compare Q4 revenue with retention policy";
+    const finalResponse: ResearchResponse = {
+      ...makeFinalResponse("run-deep-1", queryText),
+      depth: "deep",
+      rounds_executed: 2,
+      plan: {
+        ...makeFinalResponse("run-deep-1", queryText).plan,
+        sub_questions: [
+          "What was Q4 Enterprise Cloud revenue?",
+          "What retention SLA applies to analytics logs?",
+        ],
+      },
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ status: "ok", version: "0.1.0" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/research/stream")) {
+        capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encodeSse({
+                event_id: "d1",
+                run_id: "run-deep-1",
+                timestamp: "2026-12-28T00:00:00Z",
+                event_type: "run_started",
+                node: "orchestrator",
+                duration_ms: 0,
+                status: "ok",
+                details: { depth: "deep" },
+                data: null,
+              }),
+            );
+            controller.enqueue(
+              encodeSse({
+                event_id: "d2",
+                run_id: "run-deep-1",
+                timestamp: "2026-12-28T00:00:01Z",
+                event_type: "router_planned",
+                node: "router",
+                duration_ms: 20,
+                status: "ok",
+                details: { round: 1, tool_count: 1 },
+                data: {
+                  plan: {
+                    query: queryText,
+                    tools: ["sql_query"],
+                    sub_queries: { sql_query: "Q4 revenue" },
+                    sub_questions: ["What was Q4 Enterprise Cloud revenue?"],
+                    reasoning: "Round 1 SQL.",
+                  },
+                },
+              }),
+            );
+            controller.enqueue(
+              encodeSse({
+                event_id: "d3",
+                run_id: "run-deep-1",
+                timestamp: "2026-12-28T00:00:02Z",
+                event_type: "deep_round_planned",
+                node: "plan_followup",
+                duration_ms: 15,
+                status: "ok",
+                details: { round: 2, tool_count: 1 },
+                data: {
+                  round: 2,
+                  plan: {
+                    query: queryText,
+                    tools: ["rag"],
+                    sub_queries: { rag: "retention SLA" },
+                    sub_questions: ["What retention SLA applies to analytics logs?"],
+                    reasoning: "Round 2 RAG gap follow-up.",
+                  },
+                  merged_plan: finalResponse.plan,
+                },
+              }),
+            );
+            controller.enqueue(
+              encodeSse({
+                event_id: "d4",
+                run_id: "run-deep-1",
+                timestamp: "2026-12-28T00:00:03Z",
+                event_type: "run_completed",
+                node: "orchestrator",
+                duration_ms: 210,
+                status: "ok",
+                details: { depth: "deep", rounds_executed: 2 },
+                data: { result: finalResponse },
+              }),
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return new Response(JSON.stringify({ items: [], total: 0, limit: 1, offset: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const { user } = await renderAuthenticatedResearchPage();
+
+    await user.click(screen.getByRole("radio", { name: /Deep/i }));
+    await user.type(screen.getByLabelText(/Research question/i), queryText);
+    await user.click(screen.getByRole("button", { name: /Run research/i }));
+
+    expect(await screen.findByTestId("research-result-summary")).toBeInTheDocument();
+    expect(capturedBody).toMatchObject({ query: queryText, depth: "deep" });
+    expect(screen.getByTestId("stepper-round-badge")).toHaveTextContent("Deep · Round 2");
+
+    await user.click(screen.getByRole("tab", { name: /^Plan/i }));
+    const subQuestions = screen.getByTestId("plan-sub-questions");
+    expect(subQuestions).toHaveTextContent("What was Q4 Enterprise Cloud revenue?");
+    expect(subQuestions).toHaveTextContent("What retention SLA applies to analytics logs?");
   });
 });

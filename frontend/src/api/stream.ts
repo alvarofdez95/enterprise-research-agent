@@ -12,6 +12,8 @@ type ToolName = ResearchPlan["tools"][number];
 export type StreamEventType =
   | "run_started"
   | "router_planned"
+  | "deep_round_planned"
+  | "deep_research_stopped"
   | "tool_executed"
   | "tool_failed"
   | "tool_fallback_triggered"
@@ -33,6 +35,9 @@ export interface StreamErrorPayload {
 
 export interface ResearchStreamEventData {
   plan?: ResearchPlan;
+  merged_plan?: ResearchPlan;
+  round?: number;
+  reason?: string;
   tool?: ToolName;
   evidence_count?: number;
   error?: string | StreamErrorPayload;
