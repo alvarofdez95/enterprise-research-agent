@@ -6,9 +6,11 @@ import { useAuth } from "../auth/useAuth";
 import { DocumentUploadCard } from "../components/DocumentUploadCard";
 import { GdprErasurePanel } from "../components/GdprErasurePanel";
 import { TrustBadge } from "../components/TrustBadge";
+import { usePreferences } from "../preferences/usePreferences";
 
 export function DocumentsPage() {
   const { apiClient, session } = useAuth();
+  const { t } = usePreferences();
   const queryClient = useQueryClient();
   const isAdmin = session?.role === "admin";
 
@@ -94,11 +96,8 @@ export function DocumentsPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold text-slate-900">Documents &amp; GDPR</h1>
-        <p className="mt-1 text-sm text-slate-600">
-          Upload tenant-scoped RAG documents, inspect indexed chunks and trust levels, filter by
-          data subject, and execute verifiable GDPR Art. 17 erasure.
-        </p>
+        <h1 className="text-2xl font-semibold text-slate-900">{t.documentsTitle}</h1>
+        <p className="mt-1 text-sm text-slate-600">{t.documentsSubtitle}</p>
       </div>
 
       <DocumentUploadCard

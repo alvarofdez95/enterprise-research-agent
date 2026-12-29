@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 
 import { ApiClientError } from "../api/client";
 import { useAuth } from "../auth/useAuth";
+import { usePreferences } from "../preferences/usePreferences";
 
 interface LocationState {
   from?: string;
@@ -11,6 +12,7 @@ interface LocationState {
 
 export function LoginPage() {
   const { login, apiBaseUrl, apiClient } = useAuth();
+  const { locale, toggleLocale, theme, toggleTheme, t } = usePreferences();
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTarget = (location.state as LocationState | null)?.from ?? "/";
@@ -58,12 +60,33 @@ export function LoginPage() {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-slate-950 px-4 py-12 text-slate-100">
       <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/90 p-8 shadow-2xl">
+        <div className="mb-4 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            data-testid="login-locale-toggle"
+            onClick={toggleLocale}
+            aria-label={t.languageLabel}
+            className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 font-mono text-xs font-semibold text-slate-200 hover:bg-slate-700"
+          >
+            {locale.toUpperCase()}
+          </button>
+          <button
+            type="button"
+            data-testid="login-theme-toggle"
+            onClick={toggleTheme}
+            aria-pressed={theme === "dark"}
+            aria-label={theme === "dark" ? t.switchToLight : t.switchToDark}
+            className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+          >
+            {theme === "dark" ? t.themeLight : t.themeDark}
+          </button>
+        </div>
         <div className="mb-6 flex items-start justify-between gap-3">
           <div>
             <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">
-              Enterprise Research Agent
+              {t.brandTitle}
             </p>
-            <h1 className="mt-1 text-2xl font-semibold text-white">Sign in with Bearer token</h1>
+            <h1 className="mt-1 text-2xl font-semibold text-white">{t.loginTitle}</h1>
           </div>
 
           <span
@@ -88,14 +111,13 @@ export function LoginPage() {
             {healthQuery.isSuccess
               ? `API v${healthQuery.data.version}`
               : healthQuery.isError
-                ? "API unreachable"
-                : "Checking API"}
+                ? t.loginApiUnreachable
+                : t.loginCheckingApi}
           </span>
         </div>
 
         <p className="mb-6 text-sm text-slate-300">
-          Authenticate with a tenant API key or HS256 JWT. Your tenant scope and role are derived
-          strictly by the backend at{" "}
+          {t.loginSubtitlePrefix}{" "}
           <code className="rounded bg-slate-800 px-1.5 py-0.5 text-xs text-indigo-300">
             {apiBaseUrl}
           </code>
@@ -105,7 +127,7 @@ export function LoginPage() {
         <form onSubmit={handleSubmit} className="space-y-4" noValidate>
           <div>
             <label htmlFor="bearer-token" className="block text-sm font-medium text-slate-200">
-              API Key or JWT
+              {t.loginTokenLabel}
             </label>
             <div className="mt-1.5 flex rounded-lg border border-slate-700 bg-slate-950 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/30">
               <input
@@ -116,7 +138,7 @@ export function LoginPage() {
                 onChange={(e) => setCredential(e.target.value)}
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="Paste your Bearer API key or JWT"
+                placeholder={t.loginTokenPlaceholder}
                 className="w-full rounded-l-lg bg-transparent px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none"
                 disabled={submitting}
               />
@@ -126,7 +148,7 @@ export function LoginPage() {
                 aria-label={showCredential ? "Hide credential" : "Show credential"}
                 className="px-3 text-xs font-medium text-slate-400 hover:text-slate-200 focus:outline-none"
               >
-                {showCredential ? "Hide" : "Show"}
+                {showCredential ? t.loginHide : t.loginShow}
               </button>
             </div>
           </div>
@@ -148,18 +170,13 @@ export function LoginPage() {
             disabled={submitting}
             className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-400 focus:ring-offset-2 focus:ring-offset-slate-900 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {submitting ? "Verifying credential..." : "Sign in"}
+            {submitting ? t.loginSubmitting : t.loginSubmit}
           </button>
         </form>
 
         <div className="mt-6 rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs text-slate-400">
-          <p className="font-medium text-slate-300">In-memory session security</p>
-          <p className="mt-1">
-            Credentials remain strictly in browser memory and are never saved to{" "}
-            <code className="text-slate-300">localStorage</code> or{" "}
-            <code className="text-slate-300">sessionStorage</code>. Refreshing the tab clears your
-            session automatically.
-          </p>
+          <p className="font-medium text-slate-300">{t.loginSecurityTitle}</p>
+          <p className="mt-1">{t.loginSecurityBody}</p>
         </div>
       </div>
     </div>

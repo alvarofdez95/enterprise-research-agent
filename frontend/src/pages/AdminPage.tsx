@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 
 import { ApiClientError } from "../api/client";
 import { useAuth } from "../auth/useAuth";
+import { usePreferences } from "../preferences/usePreferences";
 import {
   extractCredentialsFlags,
   formatConfigValue,
@@ -84,6 +85,7 @@ function ConfigGroupCard({
 
 export function AdminPage() {
   const { apiClient, session } = useAuth();
+  const { t } = usePreferences();
   const [showRawConfig, setShowRawConfig] = useState(false);
   const [showRawMetrics, setShowRawMetrics] = useState(false);
 
@@ -240,15 +242,12 @@ export function AdminPage() {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-2xl font-semibold text-slate-900">Admin Console</h1>
+            <h1 className="text-2xl font-semibold text-slate-900">{t.adminTitle}</h1>
             <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-semibold text-indigo-800">
               v{configQuery.data?.version}
             </span>
           </div>
-          <p className="mt-1 text-sm text-slate-600">
-            Redacted runtime configuration, dependency health probes, per-tenant budget utilization,
-            and live Prometheus telemetry.
-          </p>
+          <p className="mt-1 text-sm text-slate-600">{t.adminSubtitle}</p>
         </div>
         <button
           type="button"
