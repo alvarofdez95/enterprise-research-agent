@@ -13,6 +13,7 @@ from enterprise_research_agent.tools.mcp import (
     InProcessMCPBackend,
     MCPBackend,
     MCPResearchTool,
+    RemoteMCPBackend,
 )
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.rag import RAGResearchTool
@@ -21,6 +22,7 @@ from enterprise_research_agent.tools.registry import (
     ToolFactory,
     close_tool_registry,
     create_confluence_tool,
+    create_mcp_tool,
     create_rag_retriever,
     create_rag_tool,
     create_tool_registry,
@@ -55,6 +57,7 @@ __all__ = [
     "MCPBackend",
     "MCPResearchTool",
     "RAGResearchTool",
+    "RemoteMCPBackend",
     "ResearchTool",
     "SafeSQLTool",
     "StubConfluenceBackend",
@@ -66,6 +69,7 @@ __all__ = [
     "WebSearchTool",
     "close_tool_registry",
     "create_confluence_tool",
+    "create_mcp_tool",
     "create_rag_retriever",
     "create_rag_tool",
     "create_seeded_sqlite_connection",

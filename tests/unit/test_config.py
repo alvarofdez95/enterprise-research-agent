@@ -1,5 +1,6 @@
 """Unit tests for application settings and secret handling."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -210,3 +211,39 @@ def test_get_settings_is_cached_and_resettable(monkeypatch: pytest.MonkeyPatch) 
 
     get_settings.cache_clear()
     assert get_settings().max_agent_steps == 12
+
+
+def test_mcp_server_url_validation_and_public_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings().public_summary()["mcp_backend"] == "in_process"
+
+    monkeypatch.setenv("MCP_SERVER_URL", "   ")
+    assert Settings().mcp_server_url is None
+    assert Settings().public_summary()["mcp_backend"] == "in_process"
+
+    remote = Settings(mcp_server_url="https://mcp.internal.example/mcp")
+    assert remote.mcp_server_url == "https://mcp.internal.example/mcp"
+    assert remote.public_summary()["mcp_backend"] == "remote"
+
+    with pytest.raises(ValidationError, match="http://"):
+        Settings(mcp_server_url="ftp://mcp.internal.example/mcp")
+
+
+def test_no_orphan_settings_and_env_example_parity() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    src_root = repo_root / "src" / "enterprise_research_agent"
+    source_corpus = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in src_root.rglob("*.py")
+        if path.name != "config.py"
+    )
+
+    orphan_fields = sorted(field for field in Settings.model_fields if field not in source_corpus)
+    assert orphan_fields == []
+
+    env_example_text = (repo_root / ".env.example").read_text(encoding="utf-8")
+    documented_keys = set(
+        re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", env_example_text, flags=re.MULTILINE)
+    )
+    expected_keys = {field.upper() for field in Settings.model_fields}
+    missing_from_env_example = sorted(expected_keys - documented_keys)
+    assert missing_from_env_example == []
