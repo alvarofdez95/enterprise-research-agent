@@ -247,3 +247,15 @@ def test_no_orphan_settings_and_env_example_parity() -> None:
     expected_keys = {field.upper() for field in Settings.model_fields}
     missing_from_env_example = sorted(expected_keys - documented_keys)
     assert missing_from_env_example == []
+
+
+def test_readme_documents_all_settings_and_env_example_keys() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    env_example_text = (repo_root / ".env.example").read_text(encoding="utf-8")
+
+    env_keys = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", env_example_text, flags=re.MULTILINE))
+    expected_keys = env_keys | {field.upper() for field in Settings.model_fields}
+
+    missing_in_readme = sorted(key for key in expected_keys if f"`{key}`" not in readme_text)
+    assert missing_in_readme == []
