@@ -3,7 +3,7 @@
   "info": {
     "title": "Enterprise Research Agent API",
     "description": "Multi-source enterprise research agent with parallel LangGraph orchestration, verifiable citations, tenant isolation, and structured audit trails.",
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "paths": {
     "/health": {

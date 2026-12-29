@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "enterprise-research-agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "Enterprise research agent combining multi-source routing (RAG, SQL, Web, MCP) with verifiable citations and security controls."
 readme = "README.md"
 requires-python = ">=3.12"

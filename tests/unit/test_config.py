@@ -1,11 +1,14 @@
 """Unit tests for application settings and secret handling."""
 
+import json
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from enterprise_research_agent import __version__
 from enterprise_research_agent.config import Settings, get_settings
 
 ENV_KEYS = (
@@ -259,3 +262,30 @@ def test_readme_documents_all_settings_and_env_example_keys() -> None:
 
     missing_in_readme = sorted(key for key in expected_keys if f"`{key}`" not in readme_text)
     assert missing_in_readme == []
+
+
+def test_release_version_and_docs_consistency() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+
+    pyproject_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject_data["project"]["version"] == __version__
+
+    frontend_pkg = json.loads((repo_root / "frontend" / "package.json").read_text(encoding="utf-8"))
+    assert frontend_pkg["version"] == __version__
+
+    openapi_schema = json.loads(
+        (repo_root / "frontend" / "openapi.json").read_text(encoding="utf-8")
+    )
+    assert openapi_schema["info"]["version"] == __version__
+
+    for rel_path in (
+        "docs/ARCHITECTURE.md",
+        "docs/SECURITY.md",
+        "docs/CONTRIBUTING.md",
+        "CHANGELOG.md",
+    ):
+        doc_path = repo_root / rel_path
+        assert doc_path.is_file(), f"Missing required release doc: {rel_path}"
+
+    changelog_text = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"## [{__version__}]" in changelog_text

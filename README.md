@@ -351,9 +351,12 @@ npm run build
 npm run test:e2e
 ```
 
-## Contribución
+## Documentación adicional
 
-Consulta las guías de estilo y flujo de trabajo en [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
+* [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): visión por capas y registros de decisiones de arquitectura (ADRs sobre aislamiento multi-tenant, `ToolPolicy`/`SQLGuard`, `BudgetGuard`, RAG híbrido RRF, modo `deep` y frontera del frontend).
+* [docs/SECURITY.md](docs/SECURITY.md): modelo de amenazas (T1 a T7), matriz de controles, cumplimiento EU AI Act / RGPD y checklist de endurecimiento para producción.
+* [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): flujo de trabajo y comandos de verificación de backend, frontend, OpenAPI y Playwright E2E.
+* [CHANGELOG.md](CHANGELOG.md): historial de versiones y novedades de la release actual (`v0.2.0`).
 
 ## Licencia
 

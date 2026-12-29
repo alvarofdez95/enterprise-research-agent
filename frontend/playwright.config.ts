@@ -1,7 +1,7 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const API_PORT = 8001;
-const FRONTEND_PORT = 4173;
+const API_PORT = Number(process.env.E2E_API_PORT ?? 8001);
+const FRONTEND_PORT = Number(process.env.E2E_FRONTEND_PORT ?? 4173);
 const API_BASE_URL = `http://127.0.0.1:${API_PORT}`;
 const FRONTEND_BASE_URL = `http://127.0.0.1:${FRONTEND_PORT}`;
 
