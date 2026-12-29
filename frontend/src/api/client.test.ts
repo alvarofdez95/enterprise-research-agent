@@ -216,4 +216,36 @@ describe("API client", () => {
     expect(receipt.verified_absent).toBe(true);
     expect(receipt.deleted_run_ids).toEqual(["run-1"]);
   });
+
+  it("fetches Prometheus /metrics with Bearer header and surfaces 403 errors", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response('era_research_runs_total{status="ok"} 3\n', {
+          status: 200,
+          headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: { code: "forbidden", message: "Admin role required.", run_id: "req-403" },
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const client = createApiClient(() => "era_admin_token", "http://127.0.0.1:8000");
+    const text = await client.getMetrics();
+    expect(text).toContain('era_research_runs_total{status="ok"} 3');
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe("http://127.0.0.1:8000/metrics");
+    expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer era_admin_token");
+
+    await expect(client.getMetrics()).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
+      runId: "req-403",
+    });
+  });
 });
