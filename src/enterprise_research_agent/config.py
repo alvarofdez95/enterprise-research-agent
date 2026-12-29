@@ -149,6 +149,18 @@ class Settings(BaseSettings):
             return [str(item).strip() for item in value if str(item).strip()]
         return value
 
+    @field_validator("mcp_server_url", mode="after")
+    @classmethod
+    def _validate_mcp_server_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned.startswith(("http://", "https://")):
+            raise ValueError(
+                f"Invalid MCP_SERVER_URL {value!r}: must start with 'http://' or 'https://'."
+            )
+        return cleaned
+
     @field_validator("cors_allowed_origins", mode="after")
     @classmethod
     def _validate_cors_origin_schemes(cls, origins: list[str]) -> list[str]:
@@ -227,6 +239,7 @@ class Settings(BaseSettings):
             "web_search_results": self.web_search_results,
             "confluence_enabled": self.confluence_enabled,
             "confluence_max_results": self.confluence_max_results,
+            "mcp_backend": "remote" if self.mcp_server_url is not None else "in_process",
             "router_fallback_enabled": self.router_fallback_enabled,
             "conversation_max_turns": self.conversation_max_turns,
             "extra_tool_factories_count": len(self.extra_tool_factories),

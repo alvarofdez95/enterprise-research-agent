@@ -20,7 +20,12 @@ from enterprise_research_agent.tools.confluence import (
     HTTPConfluenceBackend,
     StubConfluenceBackend,
 )
-from enterprise_research_agent.tools.mcp import MCPResearchTool
+from enterprise_research_agent.tools.mcp import (
+    InProcessMCPBackend,
+    MCPBackend,
+    MCPResearchTool,
+    RemoteMCPBackend,
+)
 from enterprise_research_agent.tools.protocol import ResearchTool
 from enterprise_research_agent.tools.rag import RAGResearchTool
 from enterprise_research_agent.tools.sql import SafeSQLTool
@@ -134,6 +139,19 @@ def create_web_search_tool(settings: Settings) -> WebSearchTool:
     return WebSearchTool(backend=backend, max_results=settings.web_search_results)
 
 
+def create_mcp_tool(settings: Settings) -> MCPResearchTool:
+    """Build the policy-governed MCPResearchTool (in-process or remote StreamableHTTP)."""
+    backend: MCPBackend
+    if settings.mcp_server_url is not None:
+        backend = RemoteMCPBackend(
+            settings.mcp_server_url,
+            timeout_seconds=settings.tool_timeout_seconds,
+        )
+    else:
+        backend = InProcessMCPBackend()
+    return MCPResearchTool(backend=backend)
+
+
 def create_confluence_tool(settings: Settings) -> ConfluenceResearchTool:
     """Build the policy-governed ConfluenceResearchTool (offline stub or live REST API)."""
     backend: ConfluenceBackend
@@ -208,7 +226,7 @@ def create_tool_registry(
         "sql_query": SafeSQLTool(llm=sql_llm),
         "rag": create_rag_tool(active, documents_dir=documents_dir),
         "web_search": create_web_search_tool(active),
-        "mcp": MCPResearchTool(),
+        "mcp": create_mcp_tool(active),
     }
     if active.confluence_enabled:
         registry["confluence"] = create_confluence_tool(active)
