@@ -34,8 +34,19 @@ export type AuditEvent = components["schemas"]["AuditEvent"];
 export type Evidence = components["schemas"]["Evidence"];
 export type CitationValidationResult = components["schemas"]["CitationValidationResult"];
 export type DocumentListResponse = components["schemas"]["DocumentListResponse"];
+export type DocumentSummary = components["schemas"]["DocumentSummary"];
+export type DocumentDeleteResponse = components["schemas"]["DocumentDeleteResponse"];
 export type DocumentIngestionJob = components["schemas"]["DocumentIngestionJob"];
+export type GDPRErasureRequest = components["schemas"]["GDPRErasureRequest"];
 export type GDPRErasureResponse = components["schemas"]["GDPRErasureResponse"];
+
+export interface UploadDocumentParams {
+  file: File;
+  dataSubjectId?: string;
+  title?: string;
+  docId?: string;
+  tenantId?: string;
+}
 
 export function getApiBaseUrl(override?: string): string {
   const raw = override ?? import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
@@ -58,6 +69,14 @@ export interface EnterpriseApiClient {
   getRunDetail: (runId: string) => Promise<RunDetailResponse>;
   deleteRun: (runId: string) => Promise<RunDeleteResponse>;
   exportRun: (runId: string, format: ExportFormat) => Promise<ExportRunResult>;
+  listDocuments: (params?: {
+    dataSubjectId?: string;
+    tenantId?: string;
+  }) => Promise<DocumentListResponse>;
+  uploadDocument: (params: UploadDocumentParams) => Promise<DocumentIngestionJob>;
+  getDocumentJob: (jobId: string) => Promise<DocumentIngestionJob>;
+  deleteDocument: (docId: string) => Promise<DocumentDeleteResponse>;
+  eraseDataSubject: (request: GDPRErasureRequest) => Promise<GDPRErasureResponse>;
   getAdminConfig: () => Promise<AdminConfigResponse>;
   verifyToken: (token: string) => Promise<void>;
   streamResearch: (
@@ -207,6 +226,99 @@ export function createApiClient(
       const contentType = response.headers.get("Content-Type") ?? "application/octet-stream";
       const blob = await response.blob();
       return { blob, filename, contentType };
+    },
+
+    async listDocuments(params): Promise<DocumentListResponse> {
+      const trimmedSubject = params?.dataSubjectId?.trim();
+      const trimmedTenant = params?.tenantId?.trim();
+      return unwrap(
+        raw.GET("/documents", {
+          params: {
+            query: {
+              ...(trimmedSubject ? { data_subject_id: trimmedSubject } : {}),
+              ...(trimmedTenant ? { tenant_id: trimmedTenant } : {}),
+            },
+          },
+        }),
+        "Unable to fetch tenant documents.",
+      );
+    },
+
+    async uploadDocument(params: UploadDocumentParams): Promise<DocumentIngestionJob> {
+      const formData = new FormData();
+      formData.append("file", params.file, params.file.name);
+      if (params.dataSubjectId?.trim()) {
+        formData.append("data_subject_id", params.dataSubjectId.trim());
+      }
+      if (params.title?.trim()) {
+        formData.append("title", params.title.trim());
+      }
+      if (params.docId?.trim()) {
+        formData.append("doc_id", params.docId.trim());
+      }
+      if (params.tenantId?.trim()) {
+        formData.append("tenant_id", params.tenantId.trim());
+      }
+
+      const headers: Record<string, string> = {};
+      const token = getToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      let response: Response;
+      try {
+        response = await fetch(`${baseUrl}/documents`, {
+          method: "POST",
+          headers,
+          body: formData,
+        });
+      } catch {
+        throw new ApiClientError(0, "network_error", "Unable to reach upload endpoint.", null);
+      }
+
+      let parsedBody: unknown = null;
+      try {
+        const rawText = await response.text();
+        if (rawText.trim()) {
+          parsedBody = JSON.parse(rawText) as unknown;
+        }
+      } catch {
+        parsedBody = null;
+      }
+
+      if (!response.ok) {
+        throw parseApiError(response.status, parsedBody, "Unable to upload document.");
+      }
+
+      return parsedBody as DocumentIngestionJob;
+    },
+
+    async getDocumentJob(jobId: string): Promise<DocumentIngestionJob> {
+      return unwrap(
+        raw.GET("/documents/jobs/{job_id}", {
+          params: { path: { job_id: jobId } },
+        }),
+        "Unable to check document ingestion job status.",
+      );
+    },
+
+    async deleteDocument(docId: string): Promise<DocumentDeleteResponse> {
+      return unwrap(
+        raw.DELETE("/documents/{doc_id}", {
+          params: { path: { doc_id: docId } },
+        }),
+        "Unable to delete document.",
+      );
+    },
+
+    async eraseDataSubject(request: GDPRErasureRequest): Promise<GDPRErasureResponse> {
+      return unwrap(
+        raw.POST("/gdpr/erasure", {
+          body: request,
+        }),
+        "Unable to execute GDPR Art. 17 erasure.",
+      );
     },
 
     async getAdminConfig(): Promise<AdminConfigResponse> {
