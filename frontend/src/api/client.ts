@@ -78,6 +78,7 @@ export interface EnterpriseApiClient {
   deleteDocument: (docId: string) => Promise<DocumentDeleteResponse>;
   eraseDataSubject: (request: GDPRErasureRequest) => Promise<GDPRErasureResponse>;
   getAdminConfig: () => Promise<AdminConfigResponse>;
+  getMetrics: () => Promise<string>;
   verifyToken: (token: string) => Promise<void>;
   streamResearch: (
     request: ResearchRequest,
@@ -323,6 +324,37 @@ export function createApiClient(
 
     async getAdminConfig(): Promise<AdminConfigResponse> {
       return unwrap(raw.GET("/admin/config"), "Unable to load admin configuration.");
+    },
+
+    async getMetrics(): Promise<string> {
+      const headers: Record<string, string> = {
+        Accept: "text/plain; version=0.0.4, text/plain;q=0.9",
+      };
+      const token = getToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      let response: Response;
+      try {
+        response = await fetch(`${baseUrl}/metrics`, { method: "GET", headers });
+      } catch {
+        throw new ApiClientError(0, "network_error", "Unable to reach /metrics endpoint.", null);
+      }
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        let parsedBody: unknown = null;
+        try {
+          if (rawText.trim()) {
+            parsedBody = JSON.parse(rawText) as unknown;
+          }
+        } catch {
+          parsedBody = null;
+        }
+        throw parseApiError(response.status, parsedBody, "Unable to load Prometheus metrics.");
+      }
+      return rawText;
     },
 
     async verifyToken(token: string): Promise<void> {
