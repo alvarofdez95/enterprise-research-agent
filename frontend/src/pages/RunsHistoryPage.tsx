@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { ApiClientError, type StoredRunSummary } from "../api/client";
 import { useAuth } from "../auth/useAuth";
+import { usePreferences } from "../preferences/usePreferences";
 import { formatDurationCompact } from "../research/auditMetrics";
 import { formatRunTimestamp } from "../research/runComparison";
 
@@ -11,6 +12,7 @@ const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
 export function RunsHistoryPage() {
   const { apiClient, session } = useAuth();
+  const { t } = usePreferences();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -127,11 +129,8 @@ export function RunsHistoryPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold text-slate-900">Run History</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Search, inspect, delete, and compare persisted multi-source research runs scoped to your
-            tenant.
-          </p>
+          <h1 className="text-2xl font-semibold text-slate-900">{t.runsTitle}</h1>
+          <p className="mt-1 text-sm text-slate-600">{t.runsSubtitle}</p>
         </div>
         <Link
           to="/research"

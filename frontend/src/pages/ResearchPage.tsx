@@ -8,6 +8,7 @@ import { GraphTopologyPanel } from "../components/GraphTopologyPanel";
 import { ResearchQueryForm } from "../components/ResearchQueryForm";
 import { ResearchResultsTabs } from "../components/ResearchResultsTabs";
 import { ResearchStepper } from "../components/ResearchStepper";
+import { usePreferences } from "../preferences/usePreferences";
 import {
   ALL_RESEARCH_SOURCES,
   createInitialResearchStreamState,
@@ -20,6 +21,7 @@ import {
 
 export function ResearchPage() {
   const { apiClient } = useAuth();
+  const { t } = usePreferences();
   const queryClient = useQueryClient();
 
   const [query, setQuery] = useState("");
@@ -161,11 +163,8 @@ export function ResearchPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-semibold text-slate-900">Live Research</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Query enterprise SQL, tenant RAG documents, web context, and MCP tools with real-time
-            progress and verifiable citations.
-          </p>
+          <h1 className="text-2xl font-semibold text-slate-900">{t.researchTitle}</h1>
+          <p className="mt-1 text-sm text-slate-600">{t.researchSubtitle}</p>
         </div>
         {streamState.status !== "completed" && (
           <button

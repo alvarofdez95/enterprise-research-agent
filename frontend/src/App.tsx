@@ -13,6 +13,7 @@ import { RunComparePage } from "./pages/RunComparePage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { RunsHistoryPage } from "./pages/RunsHistoryPage";
 import { WorkspaceHomePage } from "./pages/WorkspaceHomePage";
+import { PreferencesProvider } from "./preferences/PreferencesContext";
 
 function RequireAuth({ children }: { children: ReactNode }) {
   const { isAuthenticated } = useAuth();
@@ -62,12 +63,14 @@ export function App() {
   );
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <AuthProvider>
-        <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-          <AppRoutes />
-        </BrowserRouter>
-      </AuthProvider>
-    </QueryClientProvider>
+    <PreferencesProvider>
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+            <AppRoutes />
+          </BrowserRouter>
+        </AuthProvider>
+      </QueryClientProvider>
+    </PreferencesProvider>
   );
 }

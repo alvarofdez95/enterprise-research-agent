@@ -2,9 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 
 import { useAuth } from "../auth/useAuth";
+import { usePreferences } from "../preferences/usePreferences";
 
 export function WorkspaceHomePage() {
   const { apiClient, session } = useAuth();
+  const { t } = usePreferences();
 
   const readyQuery = useQuery({
     queryKey: ["ready"],
@@ -22,7 +24,7 @@ export function WorkspaceHomePage() {
       <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
-            <h1 className="text-xl font-semibold text-slate-900">Research Console</h1>
+            <h1 className="text-xl font-semibold text-slate-900">{t.workspaceTitle}</h1>
             <p className="mt-1 text-sm text-slate-600">
               Authenticated session active in memory
               {session?.subject ? ` for ${session.subject}` : ""}. OpenAPI-typed client connected.
@@ -34,20 +36,20 @@ export function WorkspaceHomePage() {
                 to="/admin"
                 className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
-                Admin console
+                {t.workspaceAdminConsole}
               </Link>
             )}
             <Link
               to="/documents"
               className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
             >
-              Documents &amp; GDPR
+              {t.workspaceDocumentsGdpr}
             </Link>
             <Link
               to="/research"
               className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
             >
-              New live research
+              {t.workspaceNewResearch}
             </Link>
           </div>
         </div>
@@ -85,7 +87,7 @@ export function WorkspaceHomePage() {
 
       <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900">Recent Runs</h2>
+          <h2 className="text-base font-semibold text-slate-900">{t.workspaceRecentRuns}</h2>
           <div className="flex items-center gap-3">
             {runsQuery.isSuccess && (
               <span className="text-xs text-slate-500">{runsQuery.data.total} stored</span>
@@ -94,7 +96,7 @@ export function WorkspaceHomePage() {
               to="/runs"
               className="text-xs font-semibold text-indigo-700 hover:text-indigo-500"
             >
-              View all runs &rarr;
+              {t.workspaceViewAllRuns} &rarr;
             </Link>
           </div>
         </div>

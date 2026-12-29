@@ -116,6 +116,9 @@ jobs:
       - name: Build production container image with default extras
         run: docker build -t enterprise-research-agent:ci .
 
+      - name: Build frontend Nginx container image
+        run: docker build -t enterprise-research-agent-frontend:ci ./frontend
+
       - name: Smoke-test installed extras and entrypoints inside image
         run: |
           docker run --rm enterprise-research-agent:ci python -c "import anthropic, openai, psycopg; print('extras ok')"
@@ -155,3 +158,40 @@ jobs:
 
       - name: Build production bundle (Vite)
         run: npm run build
+
+  frontend-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.15"
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install backend dependencies
+        run: uv sync --locked
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install Playwright Chromium browser
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests against mock API
+        working-directory: frontend
+        run: npm run test:e2e
