@@ -2,6 +2,14 @@
 
 Agente de investigación empresarial (Python 3.12 + React 18 / TypeScript) que orquesta en paralelo múltiples fuentes de información (**SQL seguro**, **RAG híbrido**, **búsqueda web**, **herramientas MCP v2**, **Confluence** y plugins extensibles), devolviendo informes estructurados con **citas verificables `[E#]`**, **streaming SSE**, **persistencia de ejecuciones**, **aislamiento multi-tenant**, **borrado RGPD Art. 17 verificable**, **observabilidad OpenTelemetry/Prometheus** y **controles de seguridad explícitos**.
 
+## Vista previa de la interfaz web (`frontend/`)
+
+*Frontend React 18 + TypeScript servido con Nginx no-root bajo CSP estricta (citas verificables `[E#]` con panel `EvidenceDrawer`, aviso EU AI Act Art. 50 y gestión documental + borrado RGPD Art. 17):*
+
+| Informe con citas `[E#]` y `EvidenceDrawer` | Catálogo documental y borrado RGPD Art. 17 |
+| :---: | :---: |
+| ![Verifiable Research Report with Citations and Evidence Drawer](docs/images/research-citations-ui.png) | ![Documents Catalog and GDPR Art. 17 Erasure UI](docs/images/documents-gdpr-ui.png) |
+
 ## Arquitectura
 
 ```text
